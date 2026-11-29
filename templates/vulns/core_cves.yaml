@@ -1,0 +1,227 @@
+# External High-Impact Enterprise, Cloud, Network & Middleware CVE Feed (Apache-2.0)
+# Operators can drop additional NVD / CISA KEV / custom YAML or JSONL feeds in templates/vulns/
+
+- product: apache tomcat
+  vendor: apache
+  cpe_product: tomcat
+  cve: CVE-2020-1938
+  cvss: 9.8
+  severity: critical
+  min_version: "6.0.0"
+  max_version: "9.0.31"
+  kev: true
+  cwe: CWE-22
+  summary: Apache Tomcat Ghostcat AJP file read/inclusion RCE
+
+- product: apache tomcat
+  vendor: apache
+  cpe_product: tomcat
+  cve: CVE-2024-50379
+  cvss: 9.8
+  severity: critical
+  min_version: "9.0.0"
+  max_version: "9.0.98"
+  cwe: CWE-367
+  summary: Apache Tomcat TOCTOU race condition RCE on case-insensitive filesystems
+
+- product: apache activemq
+  vendor: apache
+  cpe_product: activemq
+  cve: CVE-2023-46604
+  cvss: 10.0
+  severity: critical
+  min_version: "5.0.0"
+  max_version: "5.18.3"
+  kev: true
+  ransomware_use: true
+  cwe: CWE-502
+  summary: Apache ActiveMQ OpenWire deserialization unauthenticated RCE
+
+- product: gitlab
+  vendor: gitlab
+  cpe_product: gitlab
+  cve: CVE-2021-22205
+  cvss: 10.0
+  severity: critical
+  min_version: "11.9.0"
+  max_version: "13.10.3"
+  kev: true
+  cwe: CWE-94
+  summary: GitLab ExifTool unauthenticated remote code execution
+
+- product: gitlab
+  vendor: gitlab
+  cpe_product: gitlab
+  cve: CVE-2023-7028
+  cvss: 10.0
+  severity: critical
+  min_version: "16.1.0"
+  max_version: "16.7.2"
+  kev: true
+  cwe: CWE-640
+  summary: GitLab account takeover via password reset email injection
+
+- product: confluence
+  vendor: atlassian
+  cpe_product: confluence_server
+  cve: CVE-2022-26134
+  cvss: 9.8
+  severity: critical
+  min_version: "1.3.0"
+  max_version: "7.18.1"
+  kev: true
+  ransomware_use: true
+  cwe: CWE-917
+  summary: Atlassian Confluence OGNL injection unauthenticated RCE
+
+- product: confluence
+  vendor: atlassian
+  cpe_product: confluence_server
+  cve: CVE-2023-22515
+  cvss: 9.8
+  severity: critical
+  min_version: "8.0.0"
+  max_version: "8.5.2"
+  kev: true
+  ransomware_use: true
+  cwe: CWE-287
+  summary: Atlassian Confluence broken access control privilege escalation
+
+- product: fortios
+  vendor: fortinet
+  cpe_product: fortios
+  cve: CVE-2024-21762
+  cvss: 9.8
+  severity: critical
+  min_version: "7.0.0"
+  max_version: "7.4.3"
+  kev: true
+  cwe: CWE-787
+  summary: Fortinet FortiOS SSL-VPN out-of-bounds write unauthenticated RCE
+
+- product: pan-os
+  vendor: paloaltonetworks
+  cpe_product: pan-os
+  cve: CVE-2024-3400
+  cvss: 10.0
+  severity: critical
+  min_version: "10.2.0"
+  max_version: "11.1.3"
+  kev: true
+  cwe: CWE-77
+  summary: Palo Alto Networks PAN-OS GlobalProtect command injection RCE
+
+- product: big-ip
+  vendor: f5
+  cpe_product: big-ip_access_policy_manager
+  cve: CVE-2022-1388
+  cvss: 9.8
+  severity: critical
+  min_version: "11.6.1"
+  max_version: "17.0.0"
+  kev: true
+  ransomware_use: true
+  cwe: CWE-306
+  summary: F5 BIG-IP iControl REST authentication bypass RCE
+
+- product: geoserver
+  vendor: osgeo
+  cpe_product: geoserver
+  cve: CVE-2024-36401
+  cvss: 9.8
+  severity: critical
+  min_version: "2.0.0"
+  max_version: "2.25.2"
+  kev: true
+  cwe: CWE-917
+  summary: GeoServer GeoTools XPath evaluation unauthenticated RCE
+
+- product: nacos
+  vendor: alibaba
+  cpe_product: nacos
+  cve: CVE-2021-29441
+  cvss: 9.8
+  severity: critical
+  min_version: "0.1.0"
+  max_version: "1.4.1"
+  summary: Alibaba Nacos User-Agent authentication bypass
+
+- product: harbor
+  vendor: linuxfoundation
+  cpe_product: harbor
+  cve: CVE-2019-16097
+  cvss: 9.8
+  severity: critical
+  min_version: "1.7.0"
+  max_version: "1.8.3"
+  summary: Harbor unauthenticated admin user creation
+
+- product: minio
+  vendor: minio
+  cpe_product: minio
+  cve: CVE-2023-28432
+  cvss: 7.5
+  severity: high
+  min_version: "2019.0.0"
+  max_version: "2023.3.20"
+  summary: MinIO cluster bootstrap information disclosure exposing root credentials
+
+- product: postgresql
+  vendor: postgresql
+  cpe_product: postgresql
+  cve: CVE-2019-9193
+  cvss: 7.2
+  severity: high
+  min_version: "9.3.0"
+  max_version: "11.3.0"
+  summary: PostgreSQL COPY TO/FROM PROGRAM command execution surface
+
+- product: prometheus
+  vendor: prometheus
+  cpe_product: prometheus
+  cve: CVE-2021-29622
+  cvss: 6.1
+  severity: medium
+  min_version: "2.23.0"
+  max_version: "2.27.1"
+  summary: Prometheus open redirect via /new endpoint
+
+- product: kibana
+  vendor: elastic
+  cpe_product: kibana
+  cve: CVE-2024-37287
+  cvss: 9.9
+  severity: critical
+  min_version: "8.10.0"
+  max_version: "8.15.1"
+  summary: Elastic Kibana prototype pollution leading to arbitrary code execution
+
+- product: zabbix
+  vendor: zabbix
+  cpe_product: zabbix
+  cve: CVE-2022-23131
+  cvss: 9.8
+  severity: critical
+  min_version: "5.4.0"
+  max_version: "5.4.9"
+  summary: Zabbix SAML SSO authentication bypass
+
+- product: jumpserver
+  vendor: fit2cloud
+  cpe_product: jumpserver
+  cve: CVE-2023-42820
+  cvss: 9.8
+  severity: critical
+  min_version: "2.24.0"
+  max_version: "3.6.4"
+  summary: JumpServer predictable PRNG seed password reset takeover
+
+- product: exim
+  vendor: exim
+  cpe_product: exim
+  cve: CVE-2019-10149
+  cvss: 9.8
+  severity: critical
+  min_version: "4.87"
+  max_version: "4.92"
+  summary: Exim Return of the WIZard remote command execution

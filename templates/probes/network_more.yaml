@@ -1,0 +1,222 @@
+# Clean-Room Additional TCP Network, Storage, DevOps, Blockchain & Legacy Probes (Apache-2.0)
+
+- id: probe-daytime
+  protocol: daytime
+  transport: tcp
+  ports: [13]
+  contains: ["20"]
+  tags: ["network", "legacy"]
+
+- id: probe-chargen
+  protocol: chargen
+  transport: tcp
+  ports: [19]
+  regex: '[!-~]{10,}'
+  tags: ["network", "legacy"]
+
+- id: probe-whois
+  protocol: whois
+  transport: tcp
+  ports: [43]
+  send: "example.com\r\n"
+  contains: ["domain"]
+  tags: ["network"]
+
+- id: probe-gopher
+  protocol: gopher
+  transport: tcp
+  ports: [70]
+  send: "\r\n"
+  contains: ["\t"]
+  tags: ["network", "legacy"]
+
+- id: probe-finger
+  protocol: finger
+  transport: tcp
+  ports: [79]
+  send: "\r\n"
+  regex: '(?i)(login|name|tty|idle|no one logged on|finger)'
+  tags: ["network", "legacy"]
+
+- id: probe-ident
+  protocol: ident
+  transport: tcp
+  ports: [113]
+  send: "80, 80\r\n"
+  contains: ["80"]
+  tags: ["network"]
+
+- id: probe-dcerpc
+  protocol: dcerpc
+  transport: tcp
+  ports: [135]
+  send_hex: "05000b03100000004800000001000000b810b810000000000100000000000100c4fefc9960521b10bbcb00aa0021347a00000000045d888aeb1cc9119fe808002b10486002000000"
+  contains_hex: "05000c"
+  tags: ["windows", "rpc"]
+
+- id: probe-lpd
+  protocol: lpd
+  transport: tcp
+  ports: [515]
+  send_hex: "046c700a"
+  regex: '(?i)(no entries|printer|queue|lpd|ready|warning)'
+  tags: ["printer"]
+
+- id: probe-afp
+  protocol: afp
+  transport: tcp
+  ports: [548]
+  send_hex: "00030001000000000000000000000000"
+  contains_hex: "0103"
+  tags: ["file-sharing", "apple"]
+
+- id: probe-pptp
+  protocol: pptp
+  transport: tcp
+  ports: [1723]
+  send_hex: "009c00011a2b3c4d00010000010000000000000100000001000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+  contains_hex: "1a2b3c4d"
+  tags: ["vpn", "network"]
+
+- id: probe-rtmp
+  protocol: rtmp
+  transport: tcp
+  ports: [1935]
+  send_hex: "030000000000000000"
+  contains_hex: "03"
+  tags: ["media", "streaming"]
+
+- id: probe-nfs
+  protocol: nfs
+  transport: tcp
+  ports: [2049]
+  send_hex: "80000028000000010000000000000002000186a3000000030000000000000000000000000000000000000000"
+  contains_hex: "00000001"
+  tags: ["storage", "unix"]
+
+- id: probe-firebird
+  protocol: firebird
+  transport: tcp
+  ports: [3050]
+  send_hex: "000000010000001300000002000000240000000b64656661756c742e6664620000000001"
+  contains_hex: "00000003"
+  tags: ["database"]
+
+- id: probe-http-proxy
+  protocol: http-proxy
+  transport: tcp
+  ports: [3128]
+  send: "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"
+  contains: ["HTTP/1."]
+  tags: ["proxy"]
+
+- id: probe-distcc
+  protocol: distcc
+  transport: tcp
+  ports: [3632]
+  send: "DIST00000001ARGC00000000"
+  contains: ["DONE"]
+  tags: ["devops"]
+
+- id: probe-ipfs
+  protocol: ipfs
+  transport: tcp
+  ports: [4001]
+  send: "\x13/multistream/1.0.0\n"
+  contains: ["multistream"]
+  tags: ["p2p", "blockchain"]
+
+- id: probe-melsecq
+  protocol: melsecq-discover
+  transport: tcp
+  ports: [5007]
+  send_hex: "500000ffff03000a0010000101000000000000"
+  contains_hex: "d000"
+  tags: ["ics", "ot", "plc"]
+
+- id: probe-hart-ip
+  protocol: hart-ip
+  transport: tcp
+  ports: [5094]
+  send_hex: "010000000001000d0100000000"
+  contains_hex: "01"
+  tags: ["ics", "ot"]
+
+- id: probe-xmpp
+  protocol: xmpp
+  transport: tcp
+  ports: [5222]
+  send: "<stream:stream to='localhost' xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams' version='1.0'>"
+  contains: ["stream"]
+  tags: ["chat"]
+
+- id: probe-ceph-mon
+  protocol: ceph-mon
+  transport: tcp
+  ports: [6789]
+  contains: ["ceph"]
+  tags: ["storage", "cloud-native"]
+
+- id: probe-winbox
+  protocol: winbox
+  transport: tcp
+  ports: [8291]
+  send_hex: "12024d3200000000000000000000000000000000"
+  contains_hex: "4d32"
+  tags: ["router", "mikrotik"]
+
+- id: probe-bitcoin
+  protocol: bitcoin
+  transport: tcp
+  ports: [8333]
+  send_hex: "f9beb4d976657273696f6e0000000000550000009c7c00000100000000000000e615104d00000000010000000000000000000000000000000000ffff0a000001208d010000000000000000000000000000000000ffff0a000002208d00000000000000000000000000"
+  contains_hex: "f9beb4d9"
+  tags: ["blockchain", "p2p"]
+
+- id: probe-kafka
+  protocol: kafka
+  transport: tcp
+  ports: [9092]
+  send_hex: "00000017001200000000000100097363616e6e6572303100000000"
+  contains_hex: "00000001"
+  tags: ["messaging", "bigdata"]
+
+- id: probe-jetdirect
+  protocol: jetdirect
+  transport: tcp
+  ports: [9100]
+  send: "\x1b%-12345X@PJL INFO ID\r\n\x1b%-12345X"
+  contains: ["PJL"]
+  tags: ["printer"]
+
+- id: probe-proconos
+  protocol: proconos
+  transport: tcp
+  ports: [20547]
+  send_hex: "cc01000a4002000047ee"
+  contains_hex: "cc01"
+  tags: ["ics", "ot", "plc"]
+
+- id: probe-minecraft
+  protocol: minecraft
+  transport: tcp
+  ports: [25565]
+  send_hex: "1000f405096c6f63616c686f737463dd010100"
+  contains: ["version"]
+  tags: ["gaming"]
+
+- id: probe-grpc
+  protocol: grpc
+  transport: tcp
+  ports: [50051]
+  send_hex: "505249202a20485454502f322e300d0a0d0a534d0d0a0d0a000000040000000000"
+  contains_hex: "0000"
+  tags: ["rpc", "cloud-native"]
+
+- id: probe-db2
+  protocol: db2
+  transport: tcp
+  ports: [50000]
+  send_hex: "0058d00100010052104100041147000c115a0000000000000000000c116d0000000000000000000c115e0000000000000000000c14040000000000000000000c24070000000000000000000c240f0000000000000000"
+  contains_hex: "d002"
+  tags: ["database"]

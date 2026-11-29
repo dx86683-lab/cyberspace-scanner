@@ -1,0 +1,331 @@
+package cpegen
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/cyberspace-scanner/cyberspace-scanner/internal/prober/crawler"
+	"github.com/cyberspace-scanner/cyberspace-scanner/pkg/cpe"
+	"github.com/cyberspace-scanner/cyberspace-scanner/pkg/dsl"
+	"github.com/cyberspace-scanner/cyberspace-scanner/pkg/schema"
+)
+
+func TestComputeFaviconMMH3Parity(t *testing.T) {
+	// Minimal valid 22-byte ICO header + payload
+	ico := []byte{
+		0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x10, 0x10,
+		0x00, 0x00, 0x01, 0x00, 0x20, 0x00, 0x68, 0x04,
+		0x00, 0x00, 0x16, 0x00, 0x00, 0x00, 0xDE, 0xAD, 0xBE, 0xEF,
+	}
+	if !IsValidIconBytes(ico) {
+		t.Fatal("expected ICO magic header to validate")
+	}
+	if IsValidIconBytes([]byte("<html><body>404 Not Found</body></html>")) {
+		t.Fatal("HTML 404 page must NOT validate as icon bytes")
+	}
+	got := ComputeFaviconMMH3(ico)
+	want := crawler.ComputeFaviconHash(ico)
+	if got != want || got == "" {
+		t.Fatalf("ComputeFaviconMMH3=%q != crawler.ComputeFaviconHash=%q", got, want)
+	}
+}
+
+func TestIsNetworkExposableFunnel(t *testing.T) {
+	cases := []struct {
+		cpeStr string
+		avNet  bool
+		kev    int
+		want   bool
+	}{
+		{"cpe:2.3:a:grafana:grafana:*:*:*:*:*:*:*:*", true, 0, true},
+		{"cpe:2.3:o:fortinet:fortios:*:*:*:*:*:*:*:*", true, 1, true},
+		{"cpe:2.3:h:siemens:simatic_s7-1200:*:*:*:*:*:*:*:*", true, 0, true},
+		{"cpe:2.3:a:google:chrome:*:*:*:*:*:*:*:*", true, 1, false},
+		{"cpe:2.3:o:linux:linux_kernel:*:*:*:*:*:*:*:*", true, 0, false},
+		{"cpe:2.3:a:videolan:vlc_media_player:*:*:*:*:*:*:*:*", true, 0, false},
+		{"cpe:2.3:a:libpng:libpng:*:*:*:*:*:*:*:*", false, 0, false},
+		{"cpe:2.3:a:vendor:gpu_driver:*:*:*:*:*:*:*:*", true, 0, false},
+	}
+	for _, tc := range cases {
+		w, err := cpe.Parse(tc.cpeStr)
+		if err != nil {
+			t.Fatalf("parse %s: %v", tc.cpeStr, err)
+		}
+		if got := IsNetworkExposable(w, tc.avNet, tc.kev); got != tc.want {
+			t.Errorf("IsNetworkExposable(%s) = %v, want %v", tc.cpeStr, got, tc.want)
+		}
+	}
+}
+
+func TestParseNVDCVE20ProductsAndRefs(t *testing.T) {
+	payload := `{
+		"totalResults": 2,
+		"vulnerabilities": [
+			{
+				"cve": {
+					"id": "CVE-2025-99991",
+					"descriptions": [{"lang": "en", "value": "Remote auth bypass in ExamplePanel web server."}],
+					"references": [{"url": "https://github.com/exampleorg/examplepanel/security/advisories/1"}],
+					"metrics": {"cvssMetricV31": [{"cvssData": {"baseScore": 9.8, "attackVector": "NETWORK"}}]},
+					"configurations": [{"nodes": [{"cpeMatch": [{"vulnerable": true, "criteria": "cpe:2.3:a:exampleorg:examplepanel:2.1:*:*:*:*:*:*:*"}]}]}]
+				}
+			},
+			{
+				"cve": {
+					"id": "CVE-2025-99992",
+					"descriptions": [{"lang": "en", "value": "Local privilege escalation in LocalTool."}],
+					"metrics": {"cvssMetricV31": [{"cvssData": {"baseScore": 7.8, "attackVector": "LOCAL"}}]},
+					"configurations": [{"nodes": [{"cpeMatch": [{"vulnerable": true, "criteria": "cpe:2.3:a:localorg:localtool:1.0:*:*:*:*:*:*:*"}]}]}]
+				}
+			}
+		]
+	}`
+	agg := make(map[string]*CPEProduct)
+	n, total, err := ParseNVDCVE20Products([]byte(payload), agg)
+	if err != nil || n != 2 || total != 2 {
+		t.Fatalf("ParseNVDCVE20Products got n=%d total=%d err=%v", n, total, err)
+	}
+	p, ok := agg["a:exampleorg:examplepanel"]
+	if !ok {
+		t.Fatalf("expected AV:N examplepanel to be extracted, got keys: %v", agg)
+	}
+	if p.GitHubRepo != "exampleorg/examplepanel" {
+		t.Errorf("expected github repo exampleorg/examplepanel, got %q", p.GitHubRepo)
+	}
+	if _, hasLocal := agg["a:localorg:localtool"]; hasLocal {
+		t.Errorf("expected AV:L non-KEV localtool to be skipped")
+	}
+}
+
+func TestNegativeCorpusGatePrecision(t *testing.T) {
+	gate, err := NewNegativeCorpusGate("", 0.001)
+	if err != nil {
+		t.Fatalf("NewNegativeCorpusGate: %v", err)
+	}
+	if gate.Size() < 30 {
+		t.Fatalf("expected >=30 built-in negative specimens, got %d", gate.Size())
+	}
+	target, _ := cpe.Parse("cpe:2.3:a:acme:superpanel:*")
+
+	// 1. Weak generic token ("login") MUST be rejected.
+	weak := dsl.Rule{
+		ID: "fp-weak", Product: "Acme SuperPanel", Category: "web-app", Protocol: "http",
+		CPE: "cpe:2.3:a:acme:superpanel:${version}:*:*:*:*:*:*:*",
+		Matchers: []dsl.Matcher{{Field: "title", Contains: []string{"login"}}},
+	}
+	if v := gate.Evaluate(weak, target, nil); v.Passed {
+		t.Fatalf("weak rule unexpectedly passed gate: %+v", v)
+	}
+
+	// 2. Rule matching Nginx default page MUST be rejected via negative corpus FP hit.
+	fpRule := dsl.Rule{
+		ID: "fp-nginx-fp", Product: "Acme SuperPanel", Category: "web-app", Protocol: "http",
+		CPE: "cpe:2.3:a:acme:superpanel:${version}:*:*:*:*:*:*:*",
+		Matchers: []dsl.Matcher{{Field: "title", Contains: []string{"welcome to nginx!"}}},
+	}
+	if v := gate.Evaluate(fpRule, target, nil); v.Passed || v.FPHits == 0 {
+		t.Fatalf("false-positive rule should fail with FPHits>0, got %+v", v)
+	}
+
+	// 3. Strong unique vendor header + positive sample MUST pass with 0 FP hits.
+	strong := dsl.Rule{
+		ID: "fp-acme-strong", Product: "Acme SuperPanel", Category: "web-app", Protocol: "http",
+		CPE: "cpe:2.3:a:acme:superpanel:${version}:*:*:*:*:*:*:*",
+		Matchers: []dsl.Matcher{{Field: "headers", Contains: []string{"x-acme-superpanel-version:"}}},
+	}
+	pos := &schema.AssetRecord{
+		Protocol: "http",
+		HTTP:     &schema.HTTPInfo{StatusCode: 200, Headers: map[string]string{"X-Acme-SuperPanel-Version": "3.4.1"}},
+	}
+	v := gate.Evaluate(strong, target, pos)
+	if !v.Passed || !v.PositiveHit || v.FPHits != 0 {
+		t.Fatalf("strong rule should pass cleanly, got %+v", v)
+	}
+}
+
+func TestGitHubMinerRawFaviconAndTitle(t *testing.T) {
+	ico := []byte{
+		0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x10, 0x10,
+		0x00, 0x00, 0x01, 0x00, 0x20, 0x00, 0x68, 0x04,
+		0x00, 0x00, 0x16, 0x00, 0x00, 0x00, 0x11, 0x22, 0x33, 0x44,
+	}
+	rawSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/exampleorg/coolapp/HEAD/public/favicon.ico":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(ico)
+		case "/exampleorg/coolapp/HEAD/public/index.html":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<html><head><title>CoolApp Control Console</title></head><body></body></html>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer rawSrv.Close()
+
+	miner := NewGitHubMiner(nil, false)
+	miner.RawBaseURL = rawSrv.URL
+	wfn, _ := cpe.Parse("cpe:2.3:a:exampleorg:coolapp:*")
+	prod := CPEProduct{
+		Key:        wfn.VendorProductKey(),
+		CPE:        wfn.String(),
+		WFN:        wfn,
+		Title:      "CoolApp",
+		Category:   "web-app",
+		Protocol:   "http",
+		GitHubRepo: "exampleorg/coolapp",
+	}
+	cand, err := miner.Mine(context.Background(), prod)
+	if err != nil || cand == nil {
+		t.Fatalf("GitHubMiner.Mine failed: cand=%v err=%v", cand, err)
+	}
+	gate, _ := NewNegativeCorpusGate("", 0.001)
+	verdict := gate.Evaluate(cand.Rule, wfn, cand.PositiveSample)
+	if !verdict.Passed || !verdict.PositiveHit {
+		t.Fatalf("GitHub mined rule failed gate: %+v", verdict)
+	}
+}
+
+func TestLLMMinerVertexAutoGlobalAndTieredUpgrade(t *testing.T) {
+	var vertexCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-goog-api-key") != "AQ.fakevertexkey" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		vertexCalls.Add(1)
+		// 1. Primary model (gemini-3.8-flash) returns a weak rule that fails NegativeCorpusGate,
+		//    and also tries to smuggle an icon_hash which LLMMiner MUST strip.
+		if strings.Contains(r.URL.Path, "gemini-3.8-flash") {
+			resp := map[string]any{
+				"candidates": []map[string]any{{
+					"content": map[string]any{
+						"parts": []map[string]string{{
+							"text": `{"fingerprintable":true,"product_name":"NetGuard Appliance","category":"security","protocol":"http","condition":"or","confidence":80,"matchers":[{"field":"icon_hash","equals":["12345"]},{"field":"title","contains":["login"]}],"positive_sample":{"title":"Login"}}`,
+						}},
+					},
+				}},
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+			return
+		}
+		// 2. Upgrade model (gemini-4-argon): simulate 404 on regional path -> auto project discovery -> 200 on locations/global!
+		if strings.Contains(r.URL.Path, "gemini-4-argon") && !strings.Contains(r.URL.Path, "/projects/999000111/locations/global/") {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":404,"message":"Publisher model projects/999000111/locations/us-central1/publishers/google/models/gemini-4-argon was not found"}}`))
+			return
+		}
+		if strings.Contains(r.URL.Path, "/projects/999000111/locations/global/publishers/google/models/gemini-4-argon") {
+			resp := map[string]any{
+				"candidates": []map[string]any{{
+					"content": map[string]any{
+						"parts": []map[string]string{{
+							"text": `{"fingerprintable":true,"product_name":"NetGuard Appliance","category":"security","protocol":"http","condition":"or","confidence":88,"matchers":[{"field":"headers","contains":["x-netguard-appliance:"]},{"field":"title","contains":["netguard security gateway"]}],"positive_sample":{"title":"NetGuard Security Gateway","headers":{"X-NetGuard-Appliance":"7.2.1"}}}`,
+						}},
+					},
+				}},
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	tmpDir := t.TempDir()
+	outPath := filepath.Join(tmpDir, "cpe_auto.jsonl")
+	draftsPath := filepath.Join(tmpDir, "cpe_drafts.jsonl")
+	statePath := filepath.Join(tmpDir, "state.jsonl")
+
+	rep, err := RunCrawlPipeline(context.Background(), CrawlConfig{
+		Funnel: FunnelConfig{
+			SeedCPEs:        []string{"cpe:2.3:a:netguard:netguard_appliance:*"},
+			SkipKEV:         true,
+			FetchNVDNetwork: false,
+			MaxProducts:     5,
+		},
+		LLM: LLMConfig{
+			Provider:     "auto", // MUST auto-detect "vertex" from AQ. prefix
+			BaseURL:      srv.URL,
+			APIKey:       "AQ.fakevertexkey",
+			Model:        "gemini-3.8-flash",
+			UpgradeModel: "gemini-4-argon",
+		},
+		OutPath:    outPath,
+		DraftsPath: draftsPath,
+		StatePath:  statePath,
+		Workers:    2,
+	}, nil)
+	if err != nil {
+		t.Fatalf("RunCrawlPipeline failed: %v", err)
+	}
+	// SeedCPE has KEVCount=0 and MaxCVSS=0 so let's also verify upgrade escalation when KEVCount > 0 below!
+	if rep.Drafts != 1 || rep.Passed != 0 {
+		t.Fatalf("expected weak primary draft to be rejected when non-KEV, got %+v", rep)
+	}
+
+	// Now test with a KEV-tagged CPE via NVD/JSONL cache so escalation to gemini-4-argon fires!
+	cpeCache := filepath.Join(tmpDir, "seeds.jsonl")
+	_ = os.WriteFile(cpeCache, []byte(`{"cpe":"cpe:2.3:a:netguard:netguard_gateway:*","title":"NetGuard Gateway","kev_count":1,"network_cves":1,"max_cvss":9.8}`+"\n"), 0o644)
+	rep2, err := RunCrawlPipeline(context.Background(), CrawlConfig{
+		Funnel: FunnelConfig{
+			CPEFile:         cpeCache,
+			SkipKEV:         true,
+			FetchNVDNetwork: false,
+			MaxProducts:     5,
+		},
+		LLM: LLMConfig{
+			Provider:     "auto",
+			BaseURL:      srv.URL,
+			APIKey:       "AQ.fakevertexkey",
+			Model:        "gemini-3.8-flash",
+			UpgradeModel: "gemini-4-argon",
+		},
+		OutPath:    outPath,
+		DraftsPath: draftsPath,
+		StatePath:  statePath,
+		Workers:    2,
+	}, nil)
+	if err != nil {
+		t.Fatalf("RunCrawlPipeline KEV escalation failed: %v", err)
+	}
+	if rep2.Passed != 1 || rep2.PassedUpgrade != 1 {
+		t.Fatalf("expected KEV product to pass via gemini-4-argon upgrade + global auto-discovery, got %+v", rep2)
+	}
+
+	// Verify emitted cpe_auto.jsonl loads cleanly into real pkg/dsl.Engine and matches!
+	eng, err := dsl.LoadRulesPaths(outPath)
+	if err != nil || eng.RuleCount() != 1 {
+		t.Fatalf("dsl.LoadRulesPaths(%s): count=%d err=%v", outPath, eng.RuleCount(), err)
+	}
+	hits := eng.Match(&schema.AssetRecord{
+		Protocol: "http",
+		HTTP:     &schema.HTTPInfo{Headers: map[string]string{"X-NetGuard-Appliance": "7.2.1"}},
+	})
+	if len(hits) != 1 || !strings.Contains(hits[0].CPE, "netguard_gateway") {
+		t.Fatalf("expected real DSL engine match on auto-generated rule, got %+v", hits)
+	}
+
+	// Verify checkpoint resume skips already-completed products on second run.
+	rep3, err := RunCrawlPipeline(context.Background(), CrawlConfig{
+		Funnel: FunnelConfig{
+			CPEFile:         cpeCache,
+			SkipKEV:         true,
+			FetchNVDNetwork: false,
+			MaxProducts:     5,
+		},
+		OutPath:   outPath,
+		StatePath: statePath,
+		Workers:   2,
+	}, nil)
+	if err != nil || rep3.ResumedSkipped != 1 || rep3.Processed != 0 {
+		t.Fatalf("expected resume to skip completed product, got %+v err=%v", rep3, err)
+	}
+}

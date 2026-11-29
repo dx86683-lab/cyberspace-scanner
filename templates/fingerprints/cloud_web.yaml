@@ -1,0 +1,307 @@
+# Clean-Room Cloud-Native, Web Frameworks, Middleware, DevOps & Security Fingerprints (Apache-2.0)
+
+- id: fp-openresty
+  product: OpenResty
+  category: web-server
+  protocol: http
+  cpe: "cpe:2.3:a:openresty:openresty:${version}:*:*:*:*:*:*:*"
+  field: server
+  contains: ["openresty"]
+  version_regex: '(?i)openresty/([0-9]+\.[0-9]+(?:\.[0-9]+(?:\.[0-9]+)?)?)'
+  tags: ["web", "proxy"]
+
+- id: fp-tengine
+  product: Alibaba Tengine
+  category: web-server
+  protocol: http
+  cpe: "cpe:2.3:a:alibaba:tengine:${version}:*:*:*:*:*:*:*"
+  field: server
+  contains: ["tengine"]
+  version_regex: '(?i)Tengine/([0-9]+\.[0-9]+\.[0-9]+)'
+  tags: ["web", "proxy"]
+
+- id: fp-iis
+  product: Microsoft IIS
+  category: web-server
+  protocol: http
+  cpe: "cpe:2.3:a:microsoft:internet_information_services:${version}:*:*:*:*:*:*:*"
+  field: server
+  contains: ["microsoft-iis"]
+  version_regex: '(?i)Microsoft-IIS/([0-9]+\.[0-9]+)'
+  tags: ["web", "windows"]
+
+- id: fp-traefik
+  product: Traefik Proxy
+  category: proxy
+  protocol: http
+  cpe: "cpe:2.3:a:traefik:traefik:${version}:*:*:*:*:*:*:*"
+  field: any
+  contains: ["traefik"]
+  tags: ["proxy", "cloud-native"]
+
+- id: fp-kong
+  product: Kong API Gateway
+  category: proxy
+  protocol: http
+  cpe: "cpe:2.3:a:konghq:kong:${version}:*:*:*:*:*:*:*"
+  field: headers
+  contains: ["kong"]
+  version_regex: '(?i)kong/([0-9]+\.[0-9]+\.[0-9]+)'
+  tags: ["proxy", "api-gateway"]
+
+- id: fp-haproxy
+  product: HAProxy
+  category: proxy
+  protocol: http
+  cpe: "cpe:2.3:a:haproxy:haproxy:${version}:*:*:*:*:*:*:*"
+  field: any
+  contains: ["haproxy"]
+  tags: ["proxy", "load-balancer"]
+
+- id: fp-varnish
+  product: Varnish Cache
+  category: proxy
+  protocol: http
+  cpe: "cpe:2.3:a:varnish-software:varnish_cache:${version}:*:*:*:*:*:*:*"
+  field: headers
+  contains: ["x-varnish"]
+  tags: ["proxy", "cache"]
+
+- id: fp-squid
+  product: Squid Proxy
+  category: proxy
+  protocol: http-proxy
+  cpe: "cpe:2.3:a:squid-cache:squid:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["squid"]
+  version_regex: '(?i)squid/([0-9]+\.[0-9]+)'
+  tags: ["proxy"]
+
+- id: fp-docker-registry
+  product: Docker Registry
+  category: cloud-native
+  protocol: http
+  cpe: "cpe:2.3:a:docker:registry:${version}:*:*:*:*:*:*:*"
+  field: headers
+  contains: ["docker-distribution-api-version"]
+  tags: ["cloud-native", "container"]
+
+- id: fp-hdfs-namenode
+  product: Apache Hadoop HDFS
+  category: bigdata
+  protocol: http
+  cpe: "cpe:2.3:a:apache:hadoop:${version}:*:*:*:*:*:*:*"
+  field: any
+  contains: ["hadoop", "namenode"]
+  tags: ["bigdata", "storage"]
+
+- id: fp-neo4j-http
+  product: Neo4j Graph Database
+  category: database
+  protocol: http
+  cpe: "cpe:2.3:a:neo4j:neo4j:${version}:*:*:*:*:*:*:*"
+  field: body
+  contains: ["neo4j"]
+  version_regex: '"neo4j_version"\s*:\s*"([0-9]+\.[0-9]+\.[0-9]+)"'
+  tags: ["database", "graph"]
+
+- id: fp-ethereum-rpc
+  product: Ethereum JSON-RPC Node
+  category: blockchain
+  protocol: http
+  cpe: "cpe:2.3:a:ethereum:go_ethereum:${version}:*:*:*:*:*:*:*"
+  field: any
+  contains: ["eth", "jsonrpc"]
+  tags: ["blockchain"]
+
+- id: fp-winrm
+  product: Windows Remote Management (WinRM)
+  category: remote-access
+  protocol: http
+  cpe: "cpe:2.3:o:microsoft:windows:${version}:*:*:*:*:*:*:*"
+  field: headers
+  contains: ["microsoft-httpapi"]
+  tags: ["windows", "remote"]
+
+- id: fp-kubelet
+  product: Kubernetes Kubelet
+  category: cloud-native
+  protocol: https
+  cpe: "cpe:2.3:a:kubernetes:kubelet:${version}:*:*:*:*:*:*:*"
+  field: any
+  contains: ["kubelet"]
+  tags: ["cloud-native", "k8s"]
+
+- id: fp-gitlab
+  product: GitLab
+  category: devops
+  protocol: http
+  cpe: "cpe:2.3:a:gitlab:gitlab:${version}:*:*:*:*:*:*:*"
+  field: any
+  contains: ["gitlab"]
+  tags: ["devops", "vcs"]
+
+- id: fp-harbor
+  product: Harbor Registry
+  category: cloud-native
+  protocol: http
+  cpe: "cpe:2.3:a:goharbor:harbor:${version}:*:*:*:*:*:*:*"
+  field: title
+  contains: ["harbor"]
+  tags: ["cloud-native", "container"]
+
+- id: fp-nacos
+  product: Alibaba Nacos
+  category: middleware
+  protocol: http
+  cpe: "cpe:2.3:a:alibaba:nacos:${version}:*:*:*:*:*:*:*"
+  field: title
+  contains: ["nacos"]
+  tags: ["middleware", "cloud-native"]
+
+- id: fp-spring-boot
+  product: Spring Boot
+  category: framework
+  protocol: http
+  cpe: "cpe:2.3:a:vmware:spring_boot:${version}:*:*:*:*:*:*:*"
+  field: body
+  contains: ["whitelabel error page"]
+  tags: ["java", "framework"]
+
+- id: fp-wordpress
+  product: WordPress
+  category: cms
+  protocol: http
+  cpe: "cpe:2.3:a:wordpress:wordpress:${version}:*:*:*:*:*:*:*"
+  field: meta_generator
+  contains: ["wordpress"]
+  version_regex: '(?i)WordPress ([0-9]+\.[0-9]+(?:\.[0-9]+)?)'
+  tags: ["cms", "php"]
+
+- id: fp-drupal
+  product: Drupal
+  category: cms
+  protocol: http
+  cpe: "cpe:2.3:a:drupal:drupal:${version}:*:*:*:*:*:*:*"
+  field: meta_generator
+  contains: ["drupal"]
+  version_regex: '(?i)Drupal ([0-9]+)'
+  tags: ["cms", "php"]
+
+- id: fp-php
+  product: PHP
+  category: runtime
+  protocol: http
+  cpe: "cpe:2.3:a:php:php:${version}:*:*:*:*:*:*:*"
+  field: headers
+  contains: ["x-powered-by", "php"]
+  version_regex: '(?i)PHP/([0-9]+\.[0-9]+\.[0-9]+)'
+  tags: ["runtime", "web"]
+
+- id: fp-express
+  product: Express.js
+  category: framework
+  protocol: http
+  cpe: "cpe:2.3:a:expressjs:express:${version}:*:*:*:*:*:*:*"
+  field: headers
+  contains: ["x-powered-by", "express"]
+  tags: ["nodejs", "framework"]
+
+- id: fp-aspnet
+  product: ASP.NET
+  category: framework
+  protocol: http
+  cpe: "cpe:2.3:a:microsoft:asp.net:${version}:*:*:*:*:*:*:*"
+  field: headers
+  contains: ["x-powered-by", "asp.net"]
+  tags: ["windows", "framework"]
+
+- id: fp-minio-s3
+  product: MinIO Object Storage
+  category: storage
+  protocol: http
+  cpe: "cpe:2.3:a:minio:minio:${version}:*:*:*:*:*:*:*"
+  field: headers
+  contains: ["minio"]
+  tags: ["storage", "s3"]
+
+- id: fp-rabbitmq-amqp
+  product: RabbitMQ / AMQP Broker
+  category: messaging
+  protocol: amqp
+  cpe: "cpe:2.3:a:vmware:rabbitmq:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["AMQP"]
+  tags: ["messaging"]
+
+- id: fp-mqtt-broker
+  product: MQTT Broker
+  category: iot
+  protocol: mqtt
+  cpe: "cpe:2.3:a:eclipse:mosquitto:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["MQTT"]
+  tags: ["iot", "messaging"]
+
+- id: fp-zookeeper-srv
+  product: Apache ZooKeeper
+  category: middleware
+  protocol: zookeeper
+  cpe: "cpe:2.3:a:apache:zookeeper:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["imok"]
+  tags: ["middleware", "bigdata"]
+
+- id: fp-ceph-mon
+  product: Ceph Monitor
+  category: storage
+  protocol: ceph-mon
+  cpe: "cpe:2.3:a:ceph:ceph:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["ceph"]
+  tags: ["storage", "cloud-native"]
+
+- id: fp-iec104-ics
+  product: IEC 60870-5-104 RTU
+  category: ics
+  protocol: iec104
+  cpe: "cpe:2.3:h:iec:iec_60870-5-104:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["h"]
+  tags: ["ics", "ot", "power"]
+
+- id: fp-opcua-ics
+  product: OPC-UA Server
+  category: ics
+  protocol: opcua
+  cpe: "cpe:2.3:a:opcfoundation:opc_ua:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["ACKF"]
+  tags: ["ics", "ot"]
+
+- id: fp-codesys-ics
+  product: CODESYS PLC Runtime
+  category: ics
+  protocol: codesys
+  cpe: "cpe:2.3:a:codesys:control_runtime_system:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["CODESYS"]
+  tags: ["ics", "ot", "plc"]
+
+- id: fp-niagara-fox
+  product: Tridium Niagara Fox
+  category: ics
+  protocol: fox
+  cpe: "cpe:2.3:a:tridium:niagara_framework:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["fox a"]
+  tags: ["ics", "ot", "building"]
+
+- id: fp-redlion-hmi
+  product: Red Lion Crimson3 HMI
+  category: ics
+  protocol: redlion-crimson3
+  cpe: "cpe:2.3:h:redlion:crimson:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["Red Lion"]
+  tags: ["ics", "ot", "hmi"]

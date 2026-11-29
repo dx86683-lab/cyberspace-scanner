@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Vet all packages
+        run: go vet ./...
+      - name: Cross-compile static binaries (Linux / macOS / Windows)
+        run: |
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/scanner-linux-amd64       ./cmd/scanner
+          CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o bin/scanner-linux-arm64       ./cmd/scanner
+          CGO_ENABLED=0 GOOS=darwin  GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/scanner-darwin-amd64      ./cmd/scanner
+          CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o bin/scanner-darwin-arm64      ./cmd/scanner
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/scanner-windows-amd64.exe ./cmd/scanner
+          CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o bin/scanner-windows-arm64.exe ./cmd/scanner
+      - name: Run unit and E2E tests with race detector
+        run: go test -p 2 -race -count=1 ./...
+      - name: Run zero-allocation packet benchmark
+        run: go test -bench=BenchmarkBuildTCPSYN -benchmem ./pkg/netengine/...

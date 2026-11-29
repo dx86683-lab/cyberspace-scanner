@@ -1,0 +1,160 @@
+# Extended Open-Source Fingerprints & Version Rules (Apache-2.0)
+
+- id: fp-hadoop-yarn
+  product: Apache Hadoop YARN
+  category: bigdata
+  protocol: http
+  cpe: "cpe:2.3:a:apache:hadoop:${version}:*:*:*:*:*:*:*"
+  field: title
+  contains: ["hadoop", "yarn"]
+  tags: ["bigdata", "web"]
+
+- id: fp-solr
+  product: Apache Solr
+  category: search
+  protocol: http
+  cpe: "cpe:2.3:a:apache:solr:${version}:*:*:*:*:*:*:*"
+  field: any
+  contains: ["solr"]
+  tags: ["search", "java"]
+
+- id: fp-etcd
+  product: etcd
+  category: cloud-native
+  protocol: http
+  cpe: "cpe:2.3:a:etcd-io:etcd:${version}:*:*:*:*:*:*:*"
+  field: any
+  contains: ["etcd"]
+  tags: ["cloud-native", "kv"]
+
+- id: fp-jetty
+  product: Eclipse Jetty
+  category: web-server
+  protocol: http
+  cpe: "cpe:2.3:a:eclipse:jetty:${version}:*:*:*:*:*:*:*"
+  field: server
+  contains: ["jetty"]
+  version_regex: '(?i)Jetty\(([0-9]+\.[0-9]+(?:\.[0-9]+)?)\)'
+  tags: ["web", "java"]
+
+- id: fp-tomcat
+  product: Apache Tomcat
+  category: web-server
+  protocol: http
+  cpe: "cpe:2.3:a:apache:tomcat:${version}:*:*:*:*:*:*:*"
+  field: any
+  contains: ["apache tomcat"]
+  version_regex: '(?i)Apache Tomcat/([0-9]+\.[0-9]+\.[0-9]+)'
+  tags: ["web", "java"]
+
+- id: fp-weblogic
+  product: Oracle WebLogic
+  category: middleware
+  protocol: weblogic
+  cpe: "cpe:2.3:a:oracle:weblogic_server:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["HELO:"]
+  version_regex: 'HELO:([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?)'
+  tags: ["java", "middleware"]
+
+- id: fp-activemq
+  product: Apache ActiveMQ
+  category: messaging
+  protocol: activemq
+  cpe: "cpe:2.3:a:apache:activemq:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["ActiveMQ"]
+  tags: ["messaging", "java"]
+
+- id: fp-modbus-schneider
+  product: Schneider Electric Modbus Device
+  category: ics
+  protocol: modbus
+  cpe: "cpe:2.3:h:schneider-electric:modicon_plc:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["5363686e6569646572"]
+  tags: ["ics", "ot", "plc"]
+
+- id: fp-s7-siemens
+  product: Siemens S7 PLC
+  category: ics
+  protocol: s7
+  cpe: "cpe:2.3:h:siemens:simatic_s7:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["Siemens S7"]
+  tags: ["ics", "ot", "plc"]
+
+- id: fp-bacnet-ics
+  product: BACnet/IP Device
+  category: ics
+  protocol: bacnet
+  cpe: "cpe:2.3:h:ashrae:bacnet_device:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["BACnet/IP"]
+  tags: ["ics", "ot", "building"]
+
+- id: fp-mongodb-srv
+  product: MongoDB
+  category: database
+  protocol: mongodb
+  cpe: "cpe:2.3:a:mongodb:mongodb:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["MongoDB"]
+  tags: ["database", "nosql"]
+
+- id: fp-mssql-srv
+  product: Microsoft SQL Server
+  category: database
+  protocol: mssql
+  cpe: "cpe:2.3:a:microsoft:sql_server:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["MSSQL/TDS"]
+  tags: ["database"]
+
+- id: fp-smb-srv
+  product: SMB2 File Server
+  category: file-sharing
+  protocol: smb
+  cpe: "cpe:2.3:o:microsoft:windows:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["SMB2"]
+  tags: ["file-sharing"]
+
+- id: fp-rdp-srv
+  product: Remote Desktop Protocol
+  category: remote-access
+  protocol: rdp
+  cpe: "cpe:2.3:o:microsoft:windows:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["RDP"]
+  tags: ["remote", "windows"]
+
+- id: fp-grafana-ver
+  product: Grafana
+  category: monitoring
+  protocol: http
+  cpe: "cpe:2.3:a:grafana:grafana:${version}:*:*:*:*:*:*:*"
+  field: body
+  contains: ["grafana"]
+  version_regex: '(?i)Grafana v?([0-9]+\.[0-9]+\.[0-9]+)'
+  tags: ["monitoring", "web"]
+
+- id: fp-kibana-ver
+  product: Kibana
+  category: monitoring
+  protocol: http
+  cpe: "cpe:2.3:a:elastic:kibana:${version}:*:*:*:*:*:*:*"
+  field: headers
+  contains: ["kbn-version"]
+  version_regex: '(?i)kbn-version:\s*([0-9]+\.[0-9]+\.[0-9]+)'
+  tags: ["monitoring", "web"]
+
+- id: fp-prometheus-ver
+  product: Prometheus
+  category: monitoring
+  protocol: http
+  cpe: "cpe:2.3:a:prometheus:prometheus:${version}:*:*:*:*:*:*:*"
+  field: body
+  contains: ["prometheus"]
+  version_regex: '(?i)Prometheus ([0-9]+\.[0-9]+\.[0-9]+)'
+  tags: ["monitoring", "cloud-native"]

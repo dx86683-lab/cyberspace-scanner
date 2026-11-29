@@ -1,0 +1,207 @@
+package lzr
+
+import (
+	"bytes"
+	"context"
+	"net"
+	"sync"
+	"time"
+)
+
+// Result summarizes Stage A LZR protocol pre-classification.
+type Result struct {
+	ProtocolHint  string
+	InitialBanner []byte
+	SuspectFake   bool
+}
+
+const maxTrackedIPs = 100000
+
+// Classifier implements LZR-inspired fast protocol pre-classification and fake-port circuit breaking.
+type Classifier struct {
+	mu                sync.Mutex
+	maxOpenPortsPerIP int
+	ipOpenCounts      map[string]int
+	readTimeout       time.Duration
+}
+
+// NewClassifier creates a Stage A LZR classifier.
+func NewClassifier(maxOpenPortsPerIP int, readTimeout time.Duration) *Classifier {
+	if maxOpenPortsPerIP <= 0 {
+		maxOpenPortsPerIP = 50
+	}
+	if readTimeout <= 0 {
+		readTimeout = 450 * time.Millisecond
+	}
+	return &Classifier{
+		maxOpenPortsPerIP: maxOpenPortsPerIP,
+		ipOpenCounts:      make(map[string]int),
+		readTimeout:       readTimeout,
+	}
+}
+
+// RecordOpenPort tracks per-IP open port counts and trips the circuit breaker on SYN-Proxy/honeypot storms.
+func (c *Classifier) RecordOpenPort(ip string) (suspectFake bool) {
+	return c.RecordOpenPortForTask("", ip)
+}
+
+// RecordOpenPortForTask tracks open port counts scoped per (taskID, ip) with bounded memory.
+func (c *Classifier) RecordOpenPortForTask(taskID, ip string) (suspectFake bool) {
+	key := ip
+	if taskID != "" {
+		key = taskID + "|" + ip
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.ipOpenCounts) >= maxTrackedIPs {
+		// Evict half to keep daemon memory strictly bounded.
+		evict := maxTrackedIPs / 2
+		for k := range c.ipOpenCounts {
+			delete(c.ipOpenCounts, k)
+			evict--
+			if evict <= 0 {
+				break
+			}
+		}
+	}
+	c.ipOpenCounts[key]++
+	return c.ipOpenCounts[key] > c.maxOpenPortsPerIP
+}
+
+// ClassifyBanner inspects an initial server banner and returns a protocol hint.
+func ClassifyBanner(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	switch {
+	case bytes.HasPrefix(b, []byte("SSH-")):
+		return "ssh"
+	case bytes.HasPrefix(b, []byte("HTTP/1.")), bytes.HasPrefix(b, []byte("HTTP/2")):
+		return "http"
+	case bytes.HasPrefix(b, []byte("220 ")) && (bytes.Contains(bytes.ToLower(b), []byte("smtp")) || bytes.Contains(bytes.ToLower(b), []byte("esmtp"))):
+		return "smtp"
+	case bytes.HasPrefix(b, []byte("220 ")) && bytes.Contains(bytes.ToLower(b), []byte("ftp")):
+		return "ftp"
+	case bytes.HasPrefix(b, []byte("+OK")):
+		return "pop3"
+	case bytes.HasPrefix(b, []byte("* OK")):
+		return "imap"
+	case bytes.HasPrefix(b, []byte("RFB ")):
+		return "vnc"
+	case bytes.HasPrefix(b, []byte("INFO {")) && bytes.Contains(b, []byte("server_id")):
+		return "nats"
+	case bytes.HasPrefix(b, []byte("@RSYNCD:")):
+		return "rsync"
+	case bytes.HasPrefix(b, []byte("+PONG")), bytes.HasPrefix(b, []byte("-ERR ")), bytes.HasPrefix(b, []byte("-NOAUTH")):
+		return "redis"
+	case len(b) >= 6 && b[3] == 0x00 && (b[4] == 0x0a || b[4] == 0x09) && bytes.IndexByte(b[5:], 0x00) > 0:
+		return "mysql"
+	// Match both TLS Handshake (0x16) and TLS Alert (0x15, returned when plaintext HTTP hits an HTTPS port).
+	case len(b) >= 5 && (b[0] == 0x16 || b[0] == 0x15) && b[1] == 0x03 && b[2] <= 0x04:
+		return "https"
+	}
+	return ""
+}
+
+// PreClassify opens a short-lived check for non-standard ports to identify server-first banners
+// or distinguish TLS vs HTTP in at most 1-2 round trips.
+func (c *Classifier) PreClassify(ctx context.Context, addr string, port uint16) Result {
+	// Only skip pre-probe on unambiguous well-known ports.
+	// Ports 8000 and 9000 are intentionally NOT hardcoded because they frequently host HTTP/HTTPS apps.
+	switch port {
+	case 443, 8443, 6443, 10250:
+		return Result{ProtocolHint: "https"}
+	case 80, 2375, 2379, 3000, 5000, 5601, 5984, 5985, 7474, 8080, 8086, 8088, 8123, 8200, 8500, 8545, 8888, 8983, 9001, 9090, 9200, 9870, 49152:
+		return Result{ProtocolHint: "http"}
+	case 465, 636, 990, 993, 995, 8883:
+		return Result{ProtocolHint: "tls"}
+	case 22, 2222:
+		return Result{ProtocolHint: "ssh"}
+	case 6379:
+		return Result{ProtocolHint: "redis"}
+	case 3306:
+		return Result{ProtocolHint: "mysql"}
+	case 5432:
+		return Result{ProtocolHint: "postgres"}
+	case 27017:
+		return Result{ProtocolHint: "mongodb"}
+	case 1433:
+		return Result{ProtocolHint: "mssql"}
+	case 445:
+		return Result{ProtocolHint: "smb"}
+	case 3389:
+		return Result{ProtocolHint: "rdp"}
+	case 102:
+		return Result{ProtocolHint: "s7"}
+	case 5672:
+		return Result{ProtocolHint: "amqp"}
+	case 1080:
+		return Result{ProtocolHint: "socks5"}
+	case 5005:
+		return Result{ProtocolHint: "jdwp"}
+	case 8009:
+		return Result{ProtocolHint: "ajp"}
+	case 1883:
+		return Result{ProtocolHint: "mqtt"}
+	case 502:
+		return Result{ProtocolHint: "modbus"}
+	case 25, 587:
+		return Result{ProtocolHint: "smtp"}
+	case 21:
+		return Result{ProtocolHint: "ftp"}
+	case 110:
+		return Result{ProtocolHint: "pop3"}
+	case 143:
+		return Result{ProtocolHint: "imap"}
+	case 23:
+		return Result{ProtocolHint: "telnet"}
+	case 5900:
+		return Result{ProtocolHint: "vnc"}
+	case 4222:
+		return Result{ProtocolHint: "nats"}
+	case 873:
+		return Result{ProtocolHint: "rsync"}
+	case 389, 3268:
+		return Result{ProtocolHint: "ldap"}
+	case 88:
+		return Result{ProtocolHint: "kerberos"}
+	}
+
+	dialer := &net.Dialer{Timeout: c.readTimeout}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return Result{}
+	}
+	defer func() { _ = conn.Close() }()
+
+	// Step 1: Wait briefly for server-initiated banner (SSH/MySQL/SMTP/FTP).
+	buf := make([]byte, 512)
+	_ = conn.SetReadDeadline(time.Now().Add(c.readTimeout))
+	n, _ := conn.Read(buf)
+	if n > 0 {
+		banner := append([]byte(nil), buf[:n]...)
+		return Result{
+			ProtocolHint:  ClassifyBanner(banner),
+			InitialBanner: banner,
+		}
+	}
+
+	// Step 2: Client-first probe (lightweight HTTP HEAD) to trigger HTTP or TLS Alert (0x15) responses.
+	_ = conn.SetWriteDeadline(time.Now().Add(c.readTimeout))
+	_, _ = conn.Write([]byte("HEAD / HTTP/1.0\r\nHost: localhost\r\n\r\n"))
+	_ = conn.SetReadDeadline(time.Now().Add(c.readTimeout))
+	n, _ = conn.Read(buf)
+	if n > 0 {
+		resp := append([]byte(nil), buf[:n]...)
+		hint := ClassifyBanner(resp)
+		if hint == "" && bytes.Contains(bytes.ToLower(resp), []byte("https")) {
+			hint = "https"
+		}
+		return Result{
+			ProtocolHint:  hint,
+			InitialBanner: resp,
+		}
+	}
+
+	return Result{}
+}

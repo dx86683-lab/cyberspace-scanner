@@ -1,0 +1,91 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.4.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run pre-release verification
+        run: |
+          go vet ./...
+          go test -p 2 -race -count=1 ./...
+
+      - name: Build and package Linux / macOS / Windows release archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          mkdir -p dist
+
+          TARGETS=(
+            "linux amd64"
+            "linux arm64"
+            "darwin amd64"
+            "darwin arm64"
+            "windows amd64"
+            "windows arm64"
+          )
+
+          for entry in "${TARGETS[@]}"; do
+            read -r OS ARCH <<< "${entry}"
+            EXT=""
+            if [[ "${OS}" == "windows" ]]; then
+              EXT=".exe"
+            fi
+            PKG="cyberspace-scanner_${TAG}_${OS}_${ARCH}"
+            STAGE="dist/${PKG}"
+            mkdir -p "${STAGE}"
+
+            echo "Building ${OS}/${ARCH} -> ${STAGE}/scanner${EXT}"
+            CGO_ENABLED=0 GOOS="${OS}" GOARCH="${ARCH}" \
+              go build -trimpath -ldflags="-s -w" -o "${STAGE}/scanner${EXT}" ./cmd/scanner
+
+            cp -r templates "${STAGE}/templates"
+            cp LICENSE README.md CHANGELOG.md "${STAGE}/"
+
+            if [[ "${OS}" == "windows" ]]; then
+              (cd dist && zip -qr "${PKG}.zip" "${PKG}")
+            else
+              (cd dist && tar -czf "${PKG}.tar.gz" "${PKG}")
+            fi
+            rm -rf "${STAGE}"
+          done
+
+          (cd dist && sha256sum cyberspace-scanner_* > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          gh release create "${TAG}" dist/* \
+            --title "Cyberspace Scanner ${TAG}" \
+            --generate-notes \
+            --latest

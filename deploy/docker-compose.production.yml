@@ -1,0 +1,109 @@
+services:
+  nats:
+    image: nats:2.10-alpine
+    command: ["-js", "-m", "8222", "-p", "4222"]
+    ports:
+      - "127.0.0.1:14222:4222"
+      - "127.0.0.1:18222:8222"
+    restart: unless-stopped
+
+  opensearch:
+    image: opensearchproject/opensearch:2.18.0
+    environment:
+      - discovery.type=single-node
+      - DISABLE_SECURITY_PLUGIN=true
+      - OPENSEARCH_JAVA_OPTS=-Xms1g -Xmx1g
+    ports:
+      - "127.0.0.1:9200:9200"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    volumes:
+      - opensearch_data:/usr/share/opensearch/data
+    restart: unless-stopped
+
+  scanner-control:
+    build: ..
+    command:
+      - serve
+      - --listen=0.0.0.0:8088
+      - --storage=opensearch
+      - --opensearch-url=http://opensearch:9200
+      - --templates=/app/templates
+      - --audit-log=/app/data/audit.jsonl
+    environment:
+      - SCANNER_API_KEY=${SCANNER_API_KEY:?SCANNER_API_KEY must be set in production}
+      - SCANNER_RBAC_KEYS=${SCANNER_RBAC_KEYS:-}
+    ports:
+      - "127.0.0.1:8088:8088"
+    depends_on:
+      opensearch:
+        condition: service_healthy
+      nats:
+        condition: service_started
+    read_only: true
+    volumes:
+      - scanner_data:/app/data
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  scanner-discovery:
+    build: ..
+    command:
+      - run
+      - --role=discovery
+      - --transport=nats
+      - --nats-addr=nats:4222
+      - --engine=raw
+      - --exclude-bogons
+      - --metrics-listen=0.0.0.0:19100
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_RAW
+    depends_on:
+      - nats
+    restart: unless-stopped
+
+  scanner-prober:
+    build: ..
+    command:
+      - run
+      - --role=prober
+      - --transport=nats
+      - --nats-addr=nats:4222
+      - --templates=/app/templates
+      - --metrics-listen=0.0.0.0:19100
+    depends_on:
+      - nats
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      replicas: 2
+    restart: unless-stopped
+
+  scanner-enricher:
+    build: ..
+    command:
+      - run
+      - --role=enricher
+      - --transport=nats
+      - --nats-addr=nats:4222
+      - --storage=opensearch
+      - --opensearch-url=http://opensearch:9200
+      - --opensearch-history=true
+      - --templates=/app/templates
+      - --metrics-listen=0.0.0.0:19100
+    depends_on:
+      - nats
+      - opensearch
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+volumes:
+  opensearch_data:
+  scanner_data:

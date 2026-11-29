@@ -1,0 +1,517 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Cyberspace Scanner — Asset Mapping &amp; Enterprise ASM Console</title>
+<link rel="stylesheet" href="/assets/styles.css"/>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="brand-dot" aria-hidden="true"></span>
+    <span>Cyberspace Scanner</span>
+    <span class="pill p-blue">CFS v1.3 · Enterprise ASM</span>
+  </div>
+  <nav class="nav" aria-label="Main Navigation">
+    <button type="button" class="nav-btn active" data-tab="search" data-i18n="nav_search">Asset Search</button>
+    <button type="button" class="nav-btn" data-tab="tasks" data-i18n="nav_tasks">Tasks &amp; Schedules</button>
+    <button type="button" class="nav-btn" data-tab="alerts" data-i18n="nav_alerts">Alerts &amp; Webhooks</button>
+    <button type="button" class="nav-btn" data-tab="ops" data-i18n="nav_ops">Cluster &amp; Ops</button>
+    <button type="button" class="nav-btn" data-tab="cpe" data-i18n="nav_cpe">CPE Studio</button>
+    <button type="button" class="nav-btn" data-tab="dash" data-i18n="nav_dash">Dashboard</button>
+    <button type="button" id="lang-toggle" class="btn sec sm" title="Switch Language">中文 / EN</button>
+    <input id="api-key" class="key-input" type="password" placeholder="API Key (RBAC)" title="Optional X-API-Key header" autocomplete="off"/>
+  </nav>
+</header>
+
+<div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+<main>
+  <div id="auth-banner" class="auth-banner" role="alert"></div>
+
+  <div class="cards">
+    <div class="card"><div class="k" data-i18n="kpi_assets">Total Assets</div><div class="v" id="c-assets">-</div></div>
+    <div class="card"><div class="k" data-i18n="kpi_protos">Protocols</div><div class="v" id="c-protos">-</div></div>
+    <div class="card"><div class="k" data-i18n="kpi_prods">Products</div><div class="v" id="c-prods">-</div></div>
+    <div class="card"><div class="k" data-i18n="kpi_risk">Critical / High Risk</div><div class="v v-danger" id="c-risk">-</div></div>
+    <div class="card"><div class="k" data-i18n="kpi_tls">TLS Lint Findings</div><div class="v v-warn" id="c-tls">-</div></div>
+  </div>
+
+  <!-- TAB 1: SEARCH -->
+  <section id="tab-search" class="tab active">
+    <div class="bar">
+      <input id="q" placeholder='CFS Query: (protocol="modbus" || protocol="s7") && risk="critical"  |  cvss>=7.0  |  ja4ts="..."  |  similar_dom="..."'/>
+      <button type="button" id="btn-search" class="btn" data-i18n="btn_search">Search</button>
+      <button type="button" id="btn-clear-q" class="btn sec" data-i18n="btn_clear">Clear</button>
+      <button type="button" id="btn-syntax" class="btn sec" data-i18n="btn_syntax">? Syntax</button>
+      <button type="button" id="btn-exp-csv" class="btn sec" data-i18n="btn_csv">Export CSV</button>
+      <button type="button" id="btn-exp-json" class="btn sec" data-i18n="btn_json">Export JSON</button>
+      <button type="button" id="btn-report" class="btn sec" data-i18n="btn_report">HTML Report</button>
+    </div>
+
+    <div id="syntax-help" class="syntax-box hidden">
+      <div class="syntax-head">
+        <strong data-i18n="syntax_title">CFS Boolean Query Syntax Quick Reference</strong>
+        <span class="muted" data-i18n="syntax_tip">Click any example to apply; Shift+Click any facet or badge to append with &amp;&amp;</span>
+      </div>
+      <div class="syntax-grid">
+        <div>
+          <div class="syntax-cat" data-i18n="syn_ops">Operators</div>
+          <code>=</code> (contains) · <code>==</code> (exact) · <code>!=</code> · <code>*=</code> (wildcard) · <code>~=</code> (regex) · <code>&gt;= &lt;= &gt; &lt;</code> · <code>&amp;&amp; || ! ()</code>
+        </div>
+        <div>
+          <div class="syntax-cat" data-i18n="syn_net">Network &amp; Passive TCP</div>
+          <span class="chip syn-ex" data-q='cidr="192.168.0.0/16"'>cidr="192.168.0.0/16"</span>
+          <span class="chip syn-ex" data-q='tcp_os="Linux"'>tcp_os="Linux"</span>
+          <span class="chip syn-ex" data-q='port>=8000 && port<=9000'>port&gt;=8000 &amp;&amp; port&lt;=9000</span>
+          <span class="chip syn-ex" data-q='is_ipv6="true"'>is_ipv6="true"</span>
+        </div>
+        <div>
+          <div class="syntax-cat" data-i18n="syn_web">Web / TLS / SSH / LSH</div>
+          <span class="chip syn-ex" data-q='status_code==200 && title*="Admin"'>status_code==200 &amp;&amp; title*="Admin"</span>
+          <span class="chip syn-ex" data-q='cert_expiring_days<=30'>cert_expiring_days&lt;=30</span>
+          <span class="chip syn-ex" data-q='ja4s!="" || hassh!=""'>ja4s!="" || hassh!=""</span>
+          <span class="chip syn-ex" data-q='icp!=""'>icp!=""</span>
+        </div>
+        <div>
+          <div class="syntax-cat" data-i18n="syn_risk">Risk / Cloud / Entity</div>
+          <span class="chip syn-ex" data-q='risk_score>=60'>risk_score&gt;=60</span>
+          <span class="chip syn-ex" data-q='cvss>=7.0'>cvss&gt;=7.0</span>
+          <span class="chip syn-ex" data-q='kev="true"'>kev="true"</span>
+          <span class="chip syn-ex" data-q='cloud!=""'>cloud!=""</span>
+          <span class="chip syn-ex" data-q='entity_id!=""'>entity_id!=""</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="chips" id="quick-chips">
+      <span class="chip" data-q="" data-i18n="chip_all">All Assets</span>
+      <span class="chip" data-q='risk="critical" || risk="high"' data-i18n="chip_risk">Critical / High Risk</span>
+      <span class="chip" data-q='kev="true"'>CISA KEV</span>
+      <span class="chip" data-q="cvss>=7.0">CVSS &gt;= 7.0</span>
+      <span class="chip" data-q='tag="ics"'>ICS / OT</span>
+      <span class="chip" data-q='tag="database"' data-i18n="chip_db">Databases</span>
+      <span class="chip" data-q='protocol="http" || protocol="https"' data-i18n="chip_web">Web Services</span>
+      <span class="chip" data-q='protocol="quic" || tag="http3_advertised"'>HTTP/3 &amp; QUIC</span>
+      <span class="chip" data-q='protocol="ssh"'>SSH / HASSH</span>
+      <span class="chip" data-q='protocol="smb" || protocol="ldap" || protocol="kerberos"'>AD / SMB / LDAP</span>
+      <span class="chip" data-q='is_tarpit="true" || is_honeypot="true"' data-i18n="chip_trap">Tarpits / Honeypots</span>
+    </div>
+
+    <div class="search-layout">
+      <aside class="sidebar">
+        <div class="facet-title" data-i18n="facet_risk">Risk Levels</div>
+        <div id="f-risk"></div>
+        <div class="facet-title" data-i18n="facet_cve">Known CVEs</div>
+        <div id="f-cve"></div>
+        <div class="facet-title" data-i18n="facet_proto">Top Protocols</div>
+        <div id="f-proto"></div>
+        <div class="facet-title" data-i18n="facet_prod">Top Products</div>
+        <div id="f-prod"></div>
+        <div class="facet-title" data-i18n="facet_cloud">Cloud Providers</div>
+        <div id="f-cloud"></div>
+        <div class="facet-title" data-i18n="facet_os">Passive TCP OS</div>
+        <div id="f-os"></div>
+        <div class="facet-title" data-i18n="facet_country">Countries</div>
+        <div id="f-country"></div>
+      </aside>
+      <div class="results-col">
+        <div class="pager">
+          <span id="meta">Loading...</span>
+          <div class="pager-actions">
+            <span id="search-spinner" class="spinner hidden" aria-hidden="true"></span>
+            <button type="button" id="btn-next" class="btn sec sm" disabled data-i18n="btn_next">Load Next Page &#8594;</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th data-i18n="th_host">Host / Target / OS</th>
+                <th data-i18n="th_proto">Protocol</th>
+                <th data-i18n="th_risk">Risk / CVEs</th>
+                <th data-i18n="th_fp">Fingerprints</th>
+                <th data-i18n="th_crypto">TLS / JA4S / SSH</th>
+                <th data-i18n="th_banner">Banner / Title / Actions</th>
+              </tr>
+            </thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: TASKS & SCHEDULES -->
+  <section id="tab-tasks" class="tab">
+    <div class="grid2">
+      <div class="form-box">
+        <h3 class="sec-h3" data-i18n="task_form_title">Launch On-Demand Scan Task</h3>
+        <div class="form-grid">
+          <div>
+            <label for="t-targets" data-i18n="lbl_targets">Targets (IP / CIDR / Range)</label>
+            <input id="t-targets" class="full" placeholder="192.168.1.0/24 or 10.0.0.1"/>
+          </div>
+          <div>
+            <label for="t-ports" data-i18n="lbl_ports">TCP Ports or Preset</label>
+            <input id="t-ports" class="full" list="port-presets" value="top100" placeholder="top100 or 22,80,443,8000-8080"/>
+            <datalist id="port-presets">
+              <option value="top100">top100 (120+ protocols)</option>
+              <option value="top1000">top1000</option>
+              <option value="web">web</option>
+              <option value="db">db</option>
+              <option value="ics">ics</option>
+              <option value="22,80,443,502,3306,6379,8080">Quick core ports</option>
+              <option value="1-1024">Well-known 1-1024</option>
+            </datalist>
+          </div>
+          <div>
+            <label for="t-udp" data-i18n="lbl_udp">UDP Ports (optional)</label>
+            <input id="t-udp" class="full" list="udp-presets" placeholder="udp-all or 53,123,161,443"/>
+            <datalist id="udp-presets">
+              <option value="udp-all">udp-all (18+ UDP protocols)</option>
+              <option value="53,123,161,443,500">Core UDP (DNS/NTP/SNMP/QUIC/IKE)</option>
+              <option value="53,161,443,1194,51820">VPN + QUIC + DNS/SNMP</option>
+            </datalist>
+          </div>
+          <div>
+            <label for="t-domains" data-i18n="lbl_domains">Domains (DNS -&gt; SNI scan)</label>
+            <input id="t-domains" class="full" placeholder="example.com"/>
+          </div>
+          <div>
+            <label for="t-exclude" data-i18n="lbl_exclude">Exclude CIDRs</label>
+            <input id="t-exclude" class="full" placeholder="10.0.0.0/8"/>
+          </div>
+          <div>
+            <label for="t-profile" data-i18n="lbl_profile">Profile &amp; Rate (PPS)</label>
+            <div class="inline-pair">
+              <select id="t-profile">
+                <option value="intranet">intranet</option>
+                <option value="internet">internet</option>
+              </select>
+              <input id="t-rate" type="number" min="0" placeholder="PPS (auto)"/>
+            </div>
+          </div>
+        </div>
+        <div class="form-actions">
+          <button type="button" id="btn-launch-task" class="btn" data-i18n="btn_start_scan">Start Scan Now</button>
+          <span id="t-msg" class="form-msg"></span>
+        </div>
+      </div>
+
+      <div class="form-box">
+        <h3 class="sec-h3" data-i18n="sched_form_title">Create Recurring ASM Schedule</h3>
+        <div class="form-grid">
+          <div>
+            <label for="s-name" data-i18n="lbl_sched_name">Schedule Name</label>
+            <input id="s-name" class="full" placeholder="Daily Perimeter ASM"/>
+          </div>
+          <div>
+            <label for="s-interval" data-i18n="lbl_interval">Interval Seconds (&gt;=60)</label>
+            <input id="s-interval" class="full" type="number" value="3600" min="60"/>
+          </div>
+          <div>
+            <label for="s-targets" data-i18n="lbl_targets_short">Targets</label>
+            <input id="s-targets" class="full" placeholder="10.0.0.0/24"/>
+          </div>
+          <div>
+            <label for="s-ports" data-i18n="lbl_tcp_ports">TCP Ports</label>
+            <input id="s-ports" class="full" list="port-presets" value="top100"/>
+          </div>
+          <div>
+            <label for="s-udp" data-i18n="lbl_udp_short">UDP Ports</label>
+            <input id="s-udp" class="full" list="udp-presets" placeholder="optional"/>
+          </div>
+          <div>
+            <label for="s-profile" data-i18n="lbl_profile_short">Profile</label>
+            <select id="s-profile" class="full">
+              <option value="intranet">intranet</option>
+              <option value="internet">internet</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-actions">
+          <button type="button" id="btn-add-sched" class="btn" data-i18n="btn_add_sched">Add Schedule</button>
+          <span id="s-msg" class="form-msg"></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="section-bar">
+      <h3 class="sec-h3-inline" data-i18n="tasks_table_title">Recent Scan Tasks</h3>
+      <div class="section-tools">
+        <span id="task-poll-badge" class="pill p-green hidden" data-i18n="polling_active">Auto-polling (3s)</span>
+        <button type="button" id="btn-refresh-tasks" class="btn sec sm" data-i18n="btn_refresh">Refresh</button>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Task ID</th>
+            <th data-i18n="th_targets">Targets</th>
+            <th>Ports / UDP</th>
+            <th>Profile</th>
+            <th data-i18n="th_status">Status</th>
+            <th data-i18n="th_assets">Assets / Events</th>
+            <th data-i18n="th_duration">Duration</th>
+            <th data-i18n="th_error">Error / Note</th>
+            <th data-i18n="th_action">Action</th>
+          </tr>
+        </thead>
+        <tbody id="task-rows"></tbody>
+      </table>
+    </div>
+
+    <div class="section-bar">
+      <h3 class="sec-h3-inline" data-i18n="sched_table_title">Recurring ASM Schedules</h3>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th data-i18n="th_name">Name</th>
+            <th data-i18n="th_targets">Targets</th>
+            <th>Ports / UDP</th>
+            <th>Profile</th>
+            <th data-i18n="th_interval">Interval</th>
+            <th data-i18n="th_runs">Runs</th>
+            <th data-i18n="th_last_run">Last / Next Run</th>
+            <th data-i18n="th_action">Action</th>
+          </tr>
+        </thead>
+        <tbody id="sched-rows"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB 3: ALERTS & WEBHOOKS -->
+  <section id="tab-alerts" class="tab">
+    <div class="form-box">
+      <h3 class="sec-h3" data-i18n="wh_form_title">Register ASM Webhook Destination (DingTalk / Feishu / WeCom / Slack / Generic)</h3>
+      <div class="form-grid">
+        <div>
+          <label for="w-name" data-i18n="th_name">Name</label>
+          <input id="w-name" class="full" placeholder="SOC Alert Channel"/>
+        </div>
+        <div>
+          <label for="w-type" data-i18n="lbl_wh_type">Channel Type</label>
+          <select id="w-type" class="full">
+            <option value="generic">generic (JSON)</option>
+            <option value="dingtalk">dingtalk (钉钉)</option>
+            <option value="feishu">feishu (飞书)</option>
+            <option value="wecom">wecom (企业微信)</option>
+            <option value="slack">slack</option>
+          </select>
+        </div>
+        <div>
+          <label for="w-url">Webhook URL</label>
+          <input id="w-url" class="full" placeholder="https://oapi.dingtalk.com/robot/send?access_token=..."/>
+        </div>
+      </div>
+      <div class="ev-checks">
+        <span class="muted ev-label" data-i18n="lbl_wh_events">Event Types (leave empty for default critical/drift alerts):</span>
+        <label class="chk"><input type="checkbox" name="w-ev" value="high_risk_exposure" checked/> high_risk_exposure</label>
+        <label class="chk"><input type="checkbox" name="w-ev" value="cert_lint_error" checked/> cert_lint_error</label>
+        <label class="chk"><input type="checkbox" name="w-ev" value="cert_expiring" checked/> cert_expiring</label>
+        <label class="chk"><input type="checkbox" name="w-ev" value="asset_changed" checked/> asset_changed</label>
+        <label class="chk"><input type="checkbox" name="w-ev" value="asset_disappeared" checked/> asset_disappeared</label>
+        <label class="chk"><input type="checkbox" name="w-ev" value="asset_discovered"/> asset_discovered</label>
+      </div>
+      <div class="form-actions">
+        <button type="button" id="btn-add-wh" class="btn" data-i18n="btn_add_wh">Add Webhook</button>
+        <span id="w-msg" class="form-msg"></span>
+      </div>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th data-i18n="th_name">Name</th>
+            <th data-i18n="th_type">Channel</th>
+            <th>Masked URL</th>
+            <th data-i18n="th_events">Event Types</th>
+            <th data-i18n="th_status">Status</th>
+            <th data-i18n="th_action">Action</th>
+          </tr>
+        </thead>
+        <tbody id="webhook-rows"></tbody>
+      </table>
+    </div>
+
+    <div class="section-bar">
+      <h3 class="sec-h3-inline" data-i18n="alerts_table_title">Live Asset Drift &amp; Risk Events</h3>
+      <div class="section-tools">
+        <select id="alert-sev-filter" aria-label="Filter by severity">
+          <option value="">All Severities</option>
+          <option value="critical">critical</option>
+          <option value="high">high</option>
+          <option value="medium">medium</option>
+          <option value="low">low</option>
+          <option value="info">info</option>
+        </select>
+        <button type="button" id="btn-refresh-alerts" class="btn sec sm" data-i18n="btn_refresh">Refresh</button>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th data-i18n="th_time">Time</th>
+            <th data-i18n="th_type">Type</th>
+            <th data-i18n="th_sev">Severity</th>
+            <th data-i18n="th_target">Target</th>
+            <th data-i18n="th_proto">Protocol</th>
+            <th data-i18n="th_detail">Detail</th>
+          </tr>
+        </thead>
+        <tbody id="alert-rows"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB 4: CLUSTER & OPS -->
+  <section id="tab-ops" class="tab">
+    <div class="section-bar">
+      <h3 class="sec-h3-inline"><span data-i18n="cluster_title">Distributed Worker Nodes</span> (<span id="cluster-summary">-</span>)</h3>
+      <button type="button" id="btn-refresh-ops" class="btn sec sm" data-i18n="btn_refresh">Refresh</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Worker ID</th>
+            <th>Role</th>
+            <th data-i18n="th_status">Status</th>
+            <th>Host</th>
+            <th>Vantage</th>
+            <th>Shard</th>
+            <th>Active Tasks</th>
+            <th>Sent / Hits (PPS)</th>
+            <th>Last Heartbeat</th>
+          </tr>
+        </thead>
+        <tbody id="cluster-rows"></tbody>
+      </table>
+    </div>
+
+    <div class="form-box">
+      <h3 class="sec-h3" data-i18n="exclude_title">Dynamic Runtime Opt-Out Excludes (Zero-Restart Atomic Filter)</h3>
+      <div class="form-grid form-grid-2">
+        <div>
+          <label for="ex-cidr" data-i18n="lbl_cidr">IP or CIDR to Exclude</label>
+          <input id="ex-cidr" class="full" placeholder="198.51.100.0/24 or 2001:db8::/32"/>
+        </div>
+        <div>
+          <label for="ex-reason" data-i18n="lbl_reason">Reason / Abuse Ticket</label>
+          <input id="ex-reason" class="full" placeholder="Opt-out request #2026-041"/>
+        </div>
+      </div>
+      <div class="form-actions">
+        <button type="button" id="btn-add-exclude" class="btn" data-i18n="btn_add_exclude">Add Opt-Out CIDR</button>
+        <span id="ex-msg" class="form-msg"></span>
+      </div>
+      <div class="table-wrap" style="margin-top:12px;">
+        <table>
+          <thead>
+            <tr>
+              <th>CIDR / IP</th>
+              <th data-i18n="th_reason">Reason</th>
+              <th data-i18n="th_added_at">Added At</th>
+              <th data-i18n="th_action">Action</th>
+            </tr>
+          </thead>
+          <tbody id="exclude-rows"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="section-bar">
+      <h3 class="sec-h3-inline" data-i18n="audit_title">Compliance API Audit Log (Newest First · Admin Role)</h3>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Timestamp</th>
+            <th>Actor</th>
+            <th>Role</th>
+            <th>Method</th>
+            <th>Path</th>
+            <th>Status</th>
+            <th>Latency</th>
+            <th>Remote</th>
+          </tr>
+        </thead>
+        <tbody id="audit-rows"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB 5: CPE 2.3 STUDIO (LOOKUP & FINGERPRINT GENERATOR) -->
+  <section id="tab-cpe" class="tab">
+    <div class="form-box">
+      <h3 class="sec-h3" data-i18n="cpe_studio_title">CPE 2.3 Intelligence Lookup &amp; CFS Fingerprint Synthesizer</h3>
+      <div class="form-grid">
+        <div>
+          <label for="cpe-input" data-i18n="lbl_cpe_uri">CPE 2.3 URI (a=App / o=OS / h=Hardware)</label>
+          <input id="cpe-input" class="full" value="cpe:2.3:a:apache:tomcat:*" placeholder="cpe:2.3:a:vendor:product:version:*:*:*:*:*:*:*"/>
+        </div>
+        <div>
+          <label for="cpe-sample-srv" data-i18n="lbl_cpe_srv">Optional Sample HTTP Server / Banner</label>
+          <input id="cpe-sample-srv" class="full" placeholder="e.g. Apache-Coyote/1.1 or OpenSSH_9.6p1"/>
+        </div>
+        <div>
+          <label for="cpe-sample-title" data-i18n="lbl_cpe_title">Optional Sample HTML Title</label>
+          <input id="cpe-sample-title" class="full" placeholder="e.g. Apache Tomcat/9.0.85"/>
+        </div>
+      </div>
+      <div class="form-actions">
+        <button type="button" id="btn-cpe-lookup" class="btn sec" data-i18n="btn_cpe_lookup">Lookup CPE Info</button>
+        <button type="button" id="btn-cpe-gen" class="btn" data-i18n="btn_cpe_gen">Generate Validated CFS YAML</button>
+        <label class="chk"><input type="checkbox" id="cpe-online-nvd"/> <span data-i18n="lbl_cpe_online">Query Online NIST NVD 2.0</span></label>
+        <span id="cpe-msg" class="form-msg"></span>
+      </div>
+    </div>
+    <div id="cpe-result"></div>
+  </section>
+
+  <!-- TAB 6: DASHBOARD -->
+  <section id="tab-dash" class="tab">
+    <div class="grid2">
+      <div class="form-box"><h3 class="sec-h3" data-i18n="chart_proto">Top Protocols</h3><div id="chart-proto"></div></div>
+      <div class="form-box"><h3 class="sec-h3" data-i18n="chart_prod">Top Products</h3><div id="chart-prod"></div></div>
+      <div class="form-box"><h3 class="sec-h3" data-i18n="chart_cve">Top Known CVEs</h3><div id="chart-cve"></div></div>
+      <div class="form-box"><h3 class="sec-h3" data-i18n="chart_tls">Top TLS / X.509 ZLint Findings</h3><div id="chart-tls"></div></div>
+      <div class="form-box"><h3 class="sec-h3" data-i18n="chart_cloud">Cloud Providers</h3><div id="chart-cloud"></div></div>
+      <div class="form-box"><h3 class="sec-h3" data-i18n="chart_os">Passive TCP OS Fingerprints</h3><div id="chart-os"></div></div>
+      <div class="form-box"><h3 class="sec-h3" data-i18n="chart_country">Top Countries</h3><div id="chart-country"></div></div>
+    </div>
+  </section>
+</main>
+
+<dialog id="dlg">
+  <div class="dlg-header">
+    <strong id="dlg-title">Asset Inspector</strong>
+    <div class="dlg-header-actions">
+      <button type="button" id="btn-dlg-close" class="btn sec sm" data-i18n="btn_close">Close</button>
+    </div>
+  </div>
+  <div class="dlg-tabs" id="dlg-tabs">
+    <button type="button" class="active" data-view="overview" data-i18n="tab_overview">Overview</button>
+    <button type="button" data-view="host" data-i18n="tab_host">Host Panorama</button>
+    <button type="button" data-view="entity" data-i18n="tab_entity">Entity Graph</button>
+    <button type="button" data-view="history" data-i18n="tab_history">History &amp; Diffs</button>
+    <button type="button" data-view="similar" data-i18n="tab_similar">Similar Assets (LSH)</button>
+    <button type="button" data-view="raw" data-i18n="tab_raw">Raw JSON</button>
+  </div>
+  <div id="dlg-content"></div>
+</dialog>
+
+<script src="/assets/app.js"></script>
+</body>
+</html>

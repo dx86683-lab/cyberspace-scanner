@@ -1,0 +1,136 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cyberspace-scanner-control
+  labels:
+    app: cyberspace-scanner
+    role: control
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: cyberspace-scanner
+      role: control
+  template:
+    metadata:
+      labels:
+        app: cyberspace-scanner
+        role: control
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8088"
+        prometheus.io/path: "/metrics"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: control
+          image: cyberspace-scanner:latest
+          args:
+            - serve
+            - --listen=0.0.0.0:8088
+            - --storage=opensearch
+            - --opensearch-url=http://opensearch:9200
+            - --templates=/app/templates
+          env:
+            - name: SCANNER_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: scanner-secrets
+                  key: api-key
+          ports:
+            - containerPort: 8088
+              name: http
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8088
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8088
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "2"
+              memory: "1Gi"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cyberspace-scanner-discovery
+  labels:
+    app: cyberspace-scanner
+    role: discovery
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: cyberspace-scanner
+      role: discovery
+  template:
+    metadata:
+      labels:
+        app: cyberspace-scanner
+        role: discovery
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "19100"
+        prometheus.io/path: "/metrics"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: discovery
+          image: cyberspace-scanner:latest
+          args:
+            - run
+            - --role=discovery
+            - --transport=nats
+            - --nats-addr=nats:4222
+            - --engine=raw
+            - --exclude-bogons
+            - --metrics-listen=0.0.0.0:19100
+          securityContext:
+            # Required for non-root UID 10001 to inherit file capability setcap cap_net_raw+ep on execve();
+            # bounding set strictly drops ALL other capabilities.
+            allowPrivilegeEscalation: true
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["NET_RAW"]
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "256Mi"
+            limits:
+              cpu: "2"
+              memory: "512Mi"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cyberspace-scanner-control
+spec:
+  selector:
+    app: cyberspace-scanner
+    role: control
+  ports:
+    - name: http
+      port: 8088
+      targetPort: 8088

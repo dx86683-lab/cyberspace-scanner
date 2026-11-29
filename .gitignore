@@ -1,0 +1,18 @@
+# Build outputs & cross-compiled binaries
+/bin/
+/dist/
+/scanner
+/scanner-*
+
+# Runtime data, logs, caches, and private/local packs
+*.jsonl
+*.db
+*.log
+.cache/
+.cpe_cache/
+.idea/
+.vscode/
+.DS_Store
+
+# Keep curated permissive open-source fingerprint packs tracked
+!templates/fingerprints/oss_community.jsonl

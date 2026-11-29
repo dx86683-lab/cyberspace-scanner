@@ -1,0 +1,175 @@
+# Clean-Room Declarative Enterprise, Database, RPC & Network Protocol Probes (Apache-2.0)
+
+- id: probe-cassandra-cql
+  protocol: cassandra
+  transport: tcp
+  ports: [9042]
+  send_hex: "040000000500000000"
+  contains_hex: "8400"
+  tags: ["database", "nosql"]
+
+- id: probe-neo4j-bolt
+  protocol: neo4j-bolt
+  transport: tcp
+  ports: [7687]
+  send_hex: "6060b01700000004000000030000000200000001"
+  contains_hex: "0000"
+  tags: ["database", "graph"]
+
+- id: probe-oracle-tns
+  protocol: oracle
+  transport: tcp
+  ports: [1521]
+  # Valid Oracle TNS Connect packet with (DESCRIPTION=(CONNECT_DATA=(COMMAND=version))) (len=107=0x006b, data_len=49=0x0031, data_off=58=0x003a)
+  send_hex: "006b0000010000000136012c000008007fff7f08000001000031003a0000000000000000000000000000000034e6000000010000000000000000284445534352495054494f4e3d28434f4e4e4543545f444154413d28434f4d4d414e443d76657273696f6e292929"
+  contains_hex: "00000400"
+  tags: ["database", "oracle"]
+
+- id: probe-ldap
+  protocol: ldap
+  transport: tcp
+  ports: [389]
+  send_hex: "300c020101600702010304008000"
+  contains_hex: "30"
+  tags: ["directory", "auth"]
+
+- id: probe-java-rmi
+  protocol: java-rmi
+  transport: tcp
+  ports: [1099]
+  send_hex: "4a524d4900024b"
+  contains_hex: "4e"
+  tags: ["java", "rpc"]
+
+- id: probe-activemq
+  protocol: activemq
+  transport: tcp
+  ports: [61616]
+  contains: ["ActiveMQ"]
+  tags: ["messaging", "java"]
+
+- id: probe-stomp
+  protocol: stomp
+  transport: tcp
+  ports: [61613]
+  send: "CONNECT\naccept-version:1.2\nhost:localhost\n\n\x00"
+  contains: ["CONNECTED"]
+  tags: ["messaging"]
+
+- id: probe-rtsp
+  protocol: rtsp
+  transport: tcp
+  ports: [554]
+  send: "OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n"
+  contains: ["RTSP/1.0"]
+  tags: ["media", "streaming"]
+
+- id: probe-sip-tcp
+  protocol: sip
+  transport: tcp
+  ports: [5060]
+  send: "OPTIONS sip:scan@localhost SIP/2.0\r\nVia: SIP/2.0/TCP 127.0.0.1:5060;branch=z9hG4bK1\r\nFrom: <sip:scan@localhost>;tag=1\r\nTo: <sip:scan@localhost>\r\nCall-ID: 1@localhost\r\nCSeq: 1 OPTIONS\r\nContent-Length: 0\r\n\r\n"
+  contains: ["SIP/2.0"]
+  tags: ["voip"]
+
+- id: probe-icap
+  protocol: icap
+  transport: tcp
+  ports: [1344]
+  send: "OPTIONS icap://localhost/avscan ICAP/1.0\r\nHost: localhost\r\n\r\n"
+  contains: ["ICAP/1.0"]
+  tags: ["proxy", "security"]
+
+- id: probe-ipp
+  protocol: ipp
+  transport: tcp
+  ports: [631]
+  send: "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+  contains: ["HTTP/1."]
+  tags: ["printer"]
+
+- id: probe-svn
+  protocol: svn
+  transport: tcp
+  ports: [3690]
+  contains: ["( success ("]
+  tags: ["devops", "vcs"]
+
+- id: probe-git
+  protocol: git
+  transport: tcp
+  ports: [9418]
+  send: "001egit-upload-pack /\x00host=x\x00"
+  contains: ["ERR"]
+  tags: ["devops", "vcs"]
+
+- id: probe-irc
+  protocol: irc
+  transport: tcp
+  ports: [6667]
+  send: "NICK scan01\r\nUSER scan 0 * :scan\r\n"
+  contains: ["001"]
+  tags: ["chat"]
+
+- id: probe-nntp
+  protocol: nntp
+  transport: tcp
+  ports: [119]
+  contains: ["200 "]
+  tags: ["news"]
+
+- id: probe-dict
+  protocol: dict
+  transport: tcp
+  ports: [2628]
+  contains: ["220 "]
+  tags: ["network"]
+
+- id: probe-weblogic-t3
+  protocol: weblogic
+  transport: tcp
+  ports: [7001]
+  send: "t3 12.2.1\nAS:255\nHL:19\nMS:10000000\n\n"
+  contains: ["HELO:"]
+  version_regex: 'HELO:([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?)'
+  tags: ["java", "middleware"]
+
+- id: probe-dubbo
+  protocol: dubbo
+  transport: tcp
+  ports: [20880]
+  send: "ls\r\n"
+  contains: ["dubbo>"]
+  tags: ["java", "rpc"]
+
+- id: probe-x11
+  protocol: x11
+  transport: tcp
+  ports: [6000]
+  send_hex: "6c000b000000000000000000"
+  contains_hex: "0100"
+  tags: ["remote", "desktop"]
+
+- id: probe-socks4
+  protocol: socks4
+  transport: tcp
+  ports: [1081]
+  send_hex: "040100507f00000100"
+  contains_hex: "00"
+  tags: ["proxy"]
+
+- id: probe-bgp
+  protocol: bgp
+  transport: tcp
+  ports: [179]
+  send_hex: "ffffffffffffffffffffffffffffffff001d0104fde800b4c000020100"
+  contains_hex: "ffffffffffffffffffffffffffffffff"
+  tags: ["network", "routing"]
+
+- id: probe-rpcbind
+  protocol: rpcbind
+  transport: tcp
+  ports: [111]
+  send_hex: "80000028000000010000000000000002000186a0000000020000000000000000000000000000000000000000"
+  contains_hex: "00000001"
+  tags: ["rpc", "unix"]

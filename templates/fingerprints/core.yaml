@@ -1,0 +1,287 @@
+# Community Open-Source Fingerprint & Version Extraction Templates (Apache-2.0)
+
+- id: fp-nginx
+  product: Nginx
+  category: web-server
+  protocol: http
+  cpe: "cpe:2.3:a:f5:nginx:${version}:*:*:*:*:*:*:*"
+  field: server
+  contains: ["nginx"]
+  version_regex: '(?i)nginx/([0-9]+\.[0-9]+(?:\.[0-9]+)?)'
+  tags: ["web", "proxy"]
+
+- id: fp-apache-httpd
+  product: Apache HTTP Server
+  category: web-server
+  protocol: http
+  cpe: "cpe:2.3:a:apache:http_server:${version}:*:*:*:*:*:*:*"
+  field: server
+  contains: ["apache"]
+  version_regex: '(?i)Apache/([0-9]+\.[0-9]+(?:\.[0-9]+)?)'
+  tags: ["web"]
+
+- id: fp-caddy
+  product: Caddy
+  category: web-server
+  protocol: http
+  cpe: "cpe:2.3:a:caddyserver:caddy:${version}:*:*:*:*:*:*:*"
+  field: server
+  contains: ["caddy"]
+  tags: ["web", "proxy"]
+
+- id: fp-envoy
+  product: Envoy Proxy
+  category: proxy
+  protocol: http
+  cpe: "cpe:2.3:a:envoyproxy:envoy:${version}:*:*:*:*:*:*:*"
+  field: server
+  contains: ["envoy"]
+  tags: ["proxy", "cloud-native"]
+
+- id: fp-elasticsearch
+  product: Elasticsearch
+  category: database
+  protocol: http
+  cpe: "cpe:2.3:a:elastic:elasticsearch:${version}:*:*:*:*:*:*:*"
+  field: body
+  contains: ["cluster_name", "tagline"]
+  version_regex: '"number"\s*:\s*"([0-9]+\.[0-9]+\.[0-9]+)"'
+  tags: ["database", "search"]
+
+- id: fp-grafana
+  product: Grafana
+  category: monitoring
+  protocol: http
+  cpe: "cpe:2.3:a:grafana:grafana:${version}:*:*:*:*:*:*:*"
+  field: any
+  contains: ["grafana"]
+  tags: ["monitoring", "web"]
+
+- id: fp-prometheus
+  product: Prometheus
+  category: monitoring
+  protocol: http
+  cpe: "cpe:2.3:a:prometheus:prometheus:${version}:*:*:*:*:*:*:*"
+  field: title
+  contains: ["prometheus"]
+  tags: ["monitoring", "cloud-native"]
+
+- id: fp-kibana
+  product: Kibana
+  category: monitoring
+  protocol: http
+  cpe: "cpe:2.3:a:elastic:kibana:${version}:*:*:*:*:*:*:*"
+  field: any
+  contains: ["kibana"]
+  tags: ["monitoring", "web"]
+
+- id: fp-jenkins
+  product: Jenkins
+  category: devops
+  protocol: http
+  cpe: "cpe:2.3:a:jenkins:jenkins:${version}:*:*:*:*:*:*:*"
+  field: headers
+  contains: ["x-jenkins"]
+  version_regex: '(?i)x-jenkins:\s*([0-9]+\.[0-9]+(?:\.[0-9]+)?)'
+  tags: ["devops", "ci"]
+
+- id: fp-minio
+  product: MinIO
+  category: storage
+  protocol: http
+  cpe: "cpe:2.3:a:minio:minio:${version}:*:*:*:*:*:*:*"
+  field: server
+  contains: ["minio"]
+  tags: ["storage", "s3"]
+
+- id: fp-openssh
+  product: OpenSSH
+  category: remote-access
+  protocol: ssh
+  cpe: "cpe:2.3:a:openbsd:openssh:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["OpenSSH"]
+  version_regex: 'OpenSSH_([0-9]+\.[0-9]+(?:p[0-9]+)?)'
+  tags: ["ssh", "remote"]
+
+- id: fp-redis
+  product: Redis
+  category: database
+  protocol: redis
+  cpe: "cpe:2.3:a:redis:redis:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["redis_version"]
+  version_regex: 'redis_version:([0-9]+\.[0-9]+\.[0-9]+)'
+  tags: ["database", "cache"]
+
+- id: fp-mysql
+  product: MySQL
+  category: database
+  protocol: mysql
+  cpe: "cpe:2.3:a:oracle:mysql:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["MySQL"]
+  version_regex: 'MySQL/[0-9]+ ([0-9]+\.[0-9]+\.[0-9]+)'
+  tags: ["database"]
+
+- id: fp-mariadb
+  product: MariaDB
+  category: database
+  protocol: mysql
+  cpe: "cpe:2.3:a:mariadb:mariadb:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["MariaDB"]
+  version_regex: '([0-9]+\.[0-9]+\.[0-9]+)-MariaDB'
+  tags: ["database"]
+
+- id: fp-postgres
+  product: PostgreSQL
+  category: database
+  protocol: postgres
+  cpe: "cpe:2.3:a:postgresql:postgresql:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["PostgreSQL"]
+  tags: ["database"]
+
+- id: fp-memcached
+  product: Memcached
+  category: database
+  protocol: memcached
+  cpe: "cpe:2.3:a:memcached:memcached:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["VERSION "]
+  version_regex: 'VERSION ([0-9]+\.[0-9]+\.[0-9]+)'
+  tags: ["database", "cache"]
+
+- id: fp-vnc
+  product: VNC
+  category: remote-access
+  protocol: vnc
+  cpe: "cpe:2.3:a:realvnc:vnc:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["RFB "]
+  version_regex: 'RFB ([0-9]+\.[0-9]+)'
+  tags: ["remote"]
+
+- id: fp-nats
+  product: NATS
+  category: messaging
+  protocol: nats
+  cpe: "cpe:2.3:a:nats:nats_server:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["INFO {", "server_id"]
+  version_regex: '"version"\s*:\s*"([0-9]+\.[0-9]+\.[0-9]+)"'
+  tags: ["messaging", "cloud-native"]
+
+- id: fp-rsync
+  product: rsyncd
+  category: file-transfer
+  protocol: rsync
+  cpe: "cpe:2.3:a:samba:rsync:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["@RSYNCD:"]
+  version_regex: '@RSYNCD:\s*([0-9]+\.[0-9]+)'
+  tags: ["file-transfer"]
+
+- id: fp-postfix
+  product: Postfix
+  category: mail
+  protocol: smtp
+  cpe: "cpe:2.3:a:postfix:postfix:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["Postfix"]
+  tags: ["mail"]
+
+- id: fp-vsftpd
+  product: vsftpd
+  category: file-transfer
+  protocol: ftp
+  cpe: "cpe:2.3:a:vsftpd_project:vsftpd:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["vsFTPd"]
+  version_regex: 'vsFTPd ([0-9]+\.[0-9]+\.[0-9]+)'
+  tags: ["ftp"]
+
+- id: fp-dovecot
+  product: Dovecot
+  category: mail
+  protocol: pop3
+  cpe: "cpe:2.3:a:dovecot:dovecot:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["Dovecot"]
+  tags: ["mail"]
+
+- id: fp-dovecot-imap
+  product: Dovecot
+  category: mail
+  protocol: imap
+  cpe: "cpe:2.3:a:dovecot:dovecot:${version}:*:*:*:*:*:*:*"
+  field: banner
+  contains: ["Dovecot"]
+  tags: ["mail"]
+
+- id: fp-couchdb
+  product: Apache CouchDB
+  category: database
+  protocol: http
+  cpe: "cpe:2.3:a:apache:couchdb:${version}:*:*:*:*:*:*:*"
+  field: body
+  contains: ["couchdb", "welcome"]
+  version_regex: '"version"\s*:\s*"([0-9]+\.[0-9]+\.[0-9]+)"'
+  tags: ["database"]
+
+- id: fp-clickhouse
+  product: ClickHouse
+  category: database
+  protocol: http
+  cpe: "cpe:2.3:a:clickhouse:clickhouse:${version}:*:*:*:*:*:*:*"
+  field: any
+  contains: ["clickhouse"]
+  tags: ["database", "olap"]
+
+- id: fp-influxdb
+  product: InfluxDB
+  category: database
+  protocol: http
+  cpe: "cpe:2.3:a:influxdata:influxdb:${version}:*:*:*:*:*:*:*"
+  field: headers
+  contains: ["x-influxdb-version"]
+  version_regex: '(?i)x-influxdb-version:\s*([0-9]+\.[0-9]+(?:\.[0-9]+)?)'
+  tags: ["database", "timeseries"]
+
+- id: fp-consul
+  product: HashiCorp Consul
+  category: cloud-native
+  protocol: http
+  cpe: "cpe:2.3:a:hashicorp:consul:${version}:*:*:*:*:*:*:*"
+  field: any
+  contains: ["consul"]
+  tags: ["cloud-native", "service-mesh"]
+
+- id: fp-vault
+  product: HashiCorp Vault
+  category: security
+  protocol: http
+  cpe: "cpe:2.3:a:hashicorp:vault:${version}:*:*:*:*:*:*:*"
+  field: any
+  contains: ["vault"]
+  tags: ["security", "secrets"]
+
+- id: fp-docker
+  product: Docker Engine API
+  category: cloud-native
+  protocol: http
+  cpe: "cpe:2.3:a:docker:docker:${version}:*:*:*:*:*:*:*"
+  field: headers
+  contains: ["api-version"]
+  version_regex: '(?i)server:\s*Docker/([0-9]+\.[0-9]+(?:\.[0-9]+)?)'
+  tags: ["cloud-native", "container"]
+
+- id: fp-kubernetes
+  product: Kubernetes API Server
+  category: cloud-native
+  protocol: http
+  cpe: "cpe:2.3:a:kubernetes:kubernetes:${version}:*:*:*:*:*:*:*"
+  field: body
+  contains: ["k8s", "apiversion"]
+  tags: ["cloud-native", "k8s"]

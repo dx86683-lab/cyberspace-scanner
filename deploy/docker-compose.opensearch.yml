@@ -1,0 +1,25 @@
+services:
+  opensearch:
+    image: opensearchproject/opensearch:2.17.1
+    container_name: cyberspace-opensearch
+    environment:
+      - discovery.type=single-node
+      - plugins.security.disabled=true
+      - "OPENSEARCH_JAVA_OPTS=-Xms1g -Xmx1g"
+    ports:
+      - "127.0.0.1:19201:9200"
+    volumes:
+      - opensearch_data:/usr/share/opensearch/data
+    restart: unless-stopped
+
+  nats:
+    image: nats:2.10-alpine
+    container_name: cyberspace-nats
+    command: ["-js", "-m", "8222"]
+    ports:
+      - "127.0.0.1:14222:4222"
+      - "127.0.0.1:18222:8222"
+    restart: unless-stopped
+
+volumes:
+  opensearch_data:

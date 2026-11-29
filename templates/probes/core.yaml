@@ -1,0 +1,53 @@
+# Community Open-Source Declarative Protocol Probes (Apache-2.0)
+
+- id: probe-memcached
+  protocol: memcached
+  transport: tcp
+  ports: [11211]
+  send: "version\r\n"
+  contains: ["VERSION "]
+  version_regex: 'VERSION ([0-9]+\.[0-9]+\.[0-9]+)'
+
+- id: probe-zookeeper
+  protocol: zookeeper
+  transport: tcp
+  ports: [2181]
+  send: "ruok"
+  contains: ["imok"]
+
+- id: probe-beanstalkd
+  protocol: beanstalkd
+  transport: tcp
+  ports: [11300]
+  send: "stats\r\n"
+  contains: ["current-jobs-ready"]
+  version_regex: 'version: ([0-9]+\.[0-9]+)'
+
+- id: probe-epmd
+  protocol: epmd
+  transport: tcp
+  ports: [4369]
+  send_hex: "00016e"
+  contains: ["name "]
+
+- id: probe-gearman
+  protocol: gearman
+  transport: tcp
+  ports: [4730]
+  send: "version\r\n"
+  contains: ["OK "]
+  version_regex: 'OK ([0-9]+\.[0-9]+(?:\.[0-9]+)?)'
+
+- id: probe-stun-udp
+  protocol: stun
+  transport: udp
+  ports: [3478, 5349]
+  send_hex: "000100002112a4420102030405060708090a0b0c"
+  regex: '^\x01\x01'
+
+- id: probe-ntp-udp
+  protocol: ntp
+  transport: udp
+  ports: [123]
+  send_hex: "1b0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+  regex: '^[\x1c\x24]'

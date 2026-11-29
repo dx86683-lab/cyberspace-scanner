@@ -1,0 +1,81 @@
+# Clean-Room Declarative ICS / OT / SCADA Protocol Probes (Apache-2.0)
+
+- id: probe-iec104
+  protocol: iec104
+  transport: tcp
+  ports: [2404]
+  send_hex: "680407000000"
+  contains_hex: "68040b000000"
+  tags: ["ics", "ot", "power"]
+
+- id: probe-dnp3
+  protocol: dnp3
+  transport: tcp
+  ports: [20000]
+  send_hex: "056405c901000004e921"
+  contains_hex: "0564"
+  tags: ["ics", "ot", "scada"]
+
+- id: probe-opcua
+  protocol: opcua
+  transport: tcp
+  ports: [4840]
+  send_hex: "48454c463800000000000000ffff0000ffff00000000000000000000180000006f70632e7463703a2f2f6c6f63616c686f73743a34383430"
+  contains: ["ACKF"]
+  tags: ["ics", "ot", "opcua"]
+
+- id: probe-eip
+  protocol: eip
+  transport: tcp
+  ports: [44818]
+  send_hex: "630000000000000000000000000000000000000000000000"
+  contains_hex: "6300"
+  tags: ["ics", "ot"]
+
+- id: probe-fox
+  protocol: fox
+  transport: tcp
+  ports: [1911]
+  send: "fox a 1 -1 fox hello\n{\nfox.version=s:1.0\nid=i:1\n};;\n"
+  contains: ["fox a"]
+  tags: ["ics", "ot", "building"]
+
+- id: probe-codesys
+  protocol: codesys
+  transport: tcp
+  ports: [2455]
+  send_hex: "bbbb0100000001"
+  contains_hex: "bbbb"
+  tags: ["ics", "ot", "plc"]
+
+- id: probe-omron-fins
+  protocol: omron
+  transport: tcp
+  ports: [9600]
+  send_hex: "46494e530000000c000000000000000000000000"
+  contains: ["FINS"]
+  tags: ["ics", "ot", "plc"]
+
+- id: probe-ge-srtp
+  protocol: ge-srtp
+  transport: tcp
+  ports: [18245]
+  send_hex: "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+  contains_hex: "0100"
+  tags: ["ics", "ot", "plc"]
+
+- id: probe-pcworx
+  protocol: pcworx
+  transport: tcp
+  ports: [1962]
+  send_hex: "0101001a0000000078800003000c494245544830314e305f4d00"
+  contains_hex: "8101"
+  tags: ["ics", "ot", "plc"]
+
+- id: probe-redlion-crimson3
+  protocol: redlion-crimson3
+  transport: tcp
+  ports: [789]
+  send_hex: "0004012b1b00"
+  contains_hex: "012b"
+  tags: ["ics", "ot", "hmi"]
