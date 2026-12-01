@@ -1,3 +1,5 @@
+// Package version implements bounded, strictly read-only secondary HTTP GET version extractors
+// for common cloud-native and monitoring endpoints when the root page omits exact version strings.
 package version
 
 import (

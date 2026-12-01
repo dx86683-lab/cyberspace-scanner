@@ -1,3 +1,5 @@
+// Package metrics provides lock-free atomic pipeline counters and a zero-dependency
+// Prometheus text exposition (version 0.0.4) HTTP handler for discovery, prober, and enricher telemetry.
 package metrics
 
 import (

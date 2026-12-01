@@ -1,3 +1,5 @@
+// Package prober orchestrates Stage A LZR protocol pre-classification / fake-port circuit breaking
+// and Stage B stateful protocol grabbing (Go plugins + declarative YAML probes + SAN vhost & Alt-Svc QUIC).
 package prober
 
 import (
@@ -91,6 +93,8 @@ func (w *Worker) Run(ctx context.Context) error {
 	return ctx.Err()
 }
 
+// attachHitTCP copies passive SYN-ACK TCP fingerprint metadata (p0f/JA4TS) from a DiscoveryHit
+// onto rec and marks tiny-window TCP tarpits as honeypots to suppress downstream risk false positives.
 func attachHitTCP(rec *schema.AssetRecord, hit *schema.DiscoveryHit) {
 	if rec == nil || hit == nil || hit.TCP == nil {
 		return
@@ -367,6 +371,8 @@ func (w *Worker) handleHit(ctx context.Context, hit *schema.DiscoveryHit) {
 	}
 }
 
+// sanitizeSANForVHost normalizes a certificate DNS SAN for bounded same-IP virtual-host re-probing,
+// rejecting wildcards, raw IPs, malformed hostnames, and private/internal/reserved suffixes.
 func sanitizeSANForVHost(raw string) string {
 	h := strings.ToLower(strings.TrimSpace(raw))
 	if h == "" || strings.HasPrefix(h, "*.") || strings.ContainsAny(h, " /:@*") || !strings.Contains(h, ".") {

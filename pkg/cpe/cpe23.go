@@ -1,3 +1,6 @@
+// Package cpe implements NISTIR 7695 CPE 2.3 Well-Formed Name (WFN) parsing, formatting,
+// version substitution, and NISTIR 7696 name/version-range matching across application (a),
+// operating system (o), and hardware (h) assets.
 package cpe
 
 import (

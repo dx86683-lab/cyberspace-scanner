@@ -1,3 +1,5 @@
+// Package lzr implements Stage A fast protocol pre-classification and per-(task, IP)
+// SYN-Proxy/honeypot fake-port circuit breaking inspired by LZR (USENIX Security '21).
 package lzr
 
 import (

@@ -1,3 +1,11 @@
+// Command scanner is the unified single-binary entry point for Cyberspace Scanner.
+//
+// Subcommands:
+//   - run:       Execute asset discovery, protocol probing, enrichment, and storage (all-in-one or NATS role).
+//   - serve:     Start the embedded strict-CSP Web Console and REST Search/ASM API (lite JSONL or OpenSearch).
+//   - vuln-sync: Synchronize CISA KEV, OSV, and NIST NVD 2.0 vulnerability/CPE feeds.
+//   - cpe-gen:   Inspect a single CPE 2.3 and synthesize a self-validated CFS YAML fingerprint rule.
+//   - cpe-crawl: Run the resumable automated CPE Fingerprint Factory (NVD funnel + GitHub/Docker/LLM + FP Gate).
 package main
 
 import (

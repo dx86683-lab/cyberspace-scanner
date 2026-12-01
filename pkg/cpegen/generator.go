@@ -1,3 +1,9 @@
+// Package cpegen implements both interactive single-CPE fingerprint synthesis (Lookup/Generate)
+// and the automated batch CPE Fingerprint Factory (RunCrawlPipeline):
+//   - Stage 1 (funnel.go): CISA KEV + NVD API 2.0 AV:N filtering & priority ranking
+//   - Stage 2 (miners.go): Cascading GitHub/Raw static mining (2A), loopback Docker sandbox (2B),
+//     and dual-protocol Vertex AI Express / OpenAI / DeepSeek extraction with prefix caching & circuit breaker (2C)
+//   - Stage 3 (fp_gate.go): Negative Corpus False-Positive Gate enforcing RE2 safety and <=0.1% FP rate.
 package cpegen
 
 import (

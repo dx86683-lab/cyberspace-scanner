@@ -1,3 +1,13 @@
+// Package risk evaluates security exposure scores (0-100) and machine-readable finding codes
+// for enriched AssetRecords across unauthenticated services, ICS/OT exposure, cloud-native APIs,
+// CPE/SemVer CVEs with CISA KEV / ransomware boosts, verified posture checks, and TLS compliance.
+//
+// Score thresholds map deterministically to severity levels:
+//   - >= 80: critical
+//   - >= 60: high
+//   - >= 35: medium
+//   - >  0:  low
+//   - == 0:  info (including nil, suspect_fake, or honeypot-flagged assets)
 package risk
 
 import (

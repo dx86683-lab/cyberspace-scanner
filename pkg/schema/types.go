@@ -1,3 +1,5 @@
+// Package schema defines the canonical JSON data contracts shared across discovery, prober,
+// enricher, storage, and control-plane subsystems, including deterministic Asset Drift state hashing.
 package schema
 
 import (
