@@ -80,8 +80,10 @@ var genericWeakTokens = map[string]bool{
 	"管理系统": true, "登录": true, "首页": true, "后台管理": true, "管理平台": true, "欢迎": true,
 }
 
-// genericFrameworkFaviconHashes blocks default Create-React-App, Vite, Vue, Angular, Nginx,
-// and blank ICO MMH3 hashes so scaffolding favicons never create false-positive product rules.
+// genericFrameworkFaviconHashes blocks default framework scaffolding favicons (Spring, React,
+// Vite, ASP.NET Core, Next.js, Vue CLI, DataTables, ThinkPHP) and known NVD CVE reference-hijack
+// favicons (Azure AKS docs, Metasploit, Log4j2 Antora, Jetty demo, DirtyCOW) so they never
+// create cross-vendor false-positive product rules.
 var genericFrameworkFaviconHashes = map[string]bool{
 	"0":           true,
 	"-1":          true,
@@ -90,6 +92,16 @@ var genericFrameworkFaviconHashes = map[string]bool{
 	"708578229":   true, // Generic React favicon
 	"-247388890":  true, // Generic Vite logo
 	"81586312":    true, // Generic empty favicon
+	"1772087922":  true, // ASP.NET Core default favicon
+	"-2070047203": true, // Next.js / Vercel default favicon
+	"-1252041730": true, // Vue CLI default favicon
+	"-1734818020": true, // DataTables / Dashio embedded library favicon
+	"1165838194":  true, // ThinkPHP default favicon
+	"-1508987379": true, // Azure AKS docs website favicon (frequent NVD reference hijack)
+	"-1913056903": true, // Metasploit Framework web_services favicon (frequent NVD PoC ref)
+	"-292856615":  true, // Apache Log4j2 Antora docs favicon (frequent Log4Shell ref)
+	"-629047854":  true, // Eclipse Jetty demo root favicon (frequent upstream CVE ref)
+	"-442497861":  true, // DirtyCOW advisory site favicon (frequent Linux/OS CVE ref)
 }
 
 var allowedDSLFields = map[string]bool{

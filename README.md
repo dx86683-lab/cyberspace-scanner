@@ -2,7 +2,7 @@
 
 Clean-room, **Apache-2.0**, pure-Go (`CGO_ENABLED=0`, zero external dependencies) cyberspace asset mapping and protocol probing engine designed for both **intranet asset discovery** and **Internet-wide intelligence scanning**.
 
-See [docs/DESIGN.md](docs/DESIGN.md) for the full V2 architecture RFC and [CHANGELOG.md](CHANGELOG.md) for `v0.1.0` highlights.
+See [docs/SOURCE_CODE_GUIDE.md](docs/SOURCE_CODE_GUIDE.md) for the complete source code & architecture guide (ZH), [docs/DESIGN.md](docs/DESIGN.md) for the V2 architecture RFC, and [CHANGELOG.md](CHANGELOG.md) for release highlights.
 
 ---
 

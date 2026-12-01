@@ -383,3 +383,55 @@ func TestLLMMinerCleanPromptAndFatalCircuitBreaker(t *testing.T) {
 		t.Fatalf("expected exactly 1 HTTP call before circuit breaker stopped traffic, got %d", got)
 	}
 }
+
+func TestGitHubRepoRelevanceAndFrameworkIconGuard(t *testing.T) {
+	cases := []struct {
+		repo  string
+		cpe   string
+		title string
+		want  bool
+	}{
+		{"grafana/grafana", "cpe:2.3:a:grafana:grafana:*:*:*:*:*:*:*:*", "Grafana", true},
+		{"goharbor/harbor", "cpe:2.3:a:goharbor:harbor:*:*:*:*:*:*:*:*", "Harbor", true},
+		{"apache/airflow", "cpe:2.3:a:apache:airflow:*:*:*:*:*:*:*:*", "Apache Airflow", true},
+		{"mattermost/mattermost-server", "cpe:2.3:a:mattermost:mattermost:*:*:*:*:*:*:*:*", "Mattermost", true},
+		{"backstage/backstage", "cpe:2.3:a:linuxfoundation:backstage:*:*:*:*:*:*:*:*", "Backstage", true},
+		// Mismatched / hijacked upstream or PoC repos must be rejected:
+		{"azure/aks", "cpe:2.3:o:microsoft:windows_server_2016:*:*:*:*:*:*:*:*", "Microsoft Windows Server 2016", false},
+		{"rapid7/metasploit-framework", "cpe:2.3:a:papercut:papercut_mf:*:*:*:*:*:*:*:*", "PaperCut MF", false},
+		{"apache/logging-log4j2", "cpe:2.3:a:oracle:business_intelligence:*:*:*:*:*:*:*:*", "Oracle Business Intelligence", false},
+		{"apache/logging-log4j2", "cpe:2.3:a:apache:tomcat:*:*:*:*:*:*:*:*", "Apache Tomcat", false},
+		{"eclipse/jetty.project", "cpe:2.3:a:oracle:hospitality_guest_access:*:*:*:*:*:*:*:*", "Oracle Hospitality Guest Access", false},
+		{"dirtycow/dirtycow.github.io", "cpe:2.3:a:netapp:snapprotect:*:*:*:*:*:*:*:*", "NetApp SnapProtect", false},
+		{"drun1baby/cve_pentest", "cpe:2.3:a:ruoyi:ruoyi:*:*:*:*:*:*:*:*", "RuoYi", false},
+	}
+	for _, tc := range cases {
+		wfn, err := cpe.Parse(tc.cpe)
+		if err != nil {
+			t.Fatalf("parse %s: %v", tc.cpe, err)
+		}
+		if got := IsRelevantGitHubRepo(tc.repo, wfn, tc.title); got != tc.want {
+			t.Errorf("IsRelevantGitHubRepo(%q, %s) = %v, want %v", tc.repo, tc.cpe, got, tc.want)
+		}
+	}
+
+	gate, err := NewNegativeCorpusGate("", 0.001)
+	if err != nil {
+		t.Fatalf("NewNegativeCorpusGate: %v", err)
+	}
+	wfn, _ := cpe.Parse("cpe:2.3:a:acme:portal:*:*:*:*:*:*:*:*")
+	for _, badHash := range []string{"1772087922", "-2070047203", "-1252041730", "-1508987379", "-1913056903"} {
+		rule := dsl.Rule{
+			ID:       "fp-test-bad-icon",
+			Product:  "Acme Portal",
+			Category: "web-app",
+			Protocol: "http",
+			CPE:      "cpe:2.3:a:acme:portal:${version}:*:*:*:*:*:*:*",
+			Matchers: []dsl.Matcher{{Field: "icon_hash", Equals: []string{badHash}}},
+		}
+		v := gate.Evaluate(rule, wfn, nil)
+		if v.Passed {
+			t.Errorf("expected generic/hijack icon_hash %s to be rejected by FP gate", badHash)
+		}
+	}
+}

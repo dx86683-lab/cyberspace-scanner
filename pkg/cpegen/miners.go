@@ -192,9 +192,12 @@ func (m *GitHubMiner) Mine(ctx context.Context, prod CPEProduct) (*MinedCandidat
 		return nil, nil
 	}
 	repo := strings.TrimSpace(prod.GitHubRepo)
+	if repo != "" && !IsRelevantGitHubRepo(repo, prod.WFN, prod.Title) {
+		repo = ""
+	}
 	if repo == "" && m.AllowSearch && len(m.Tokens) > 0 {
 		found, err := m.searchRepo(ctx, prod)
-		if err == nil {
+		if err == nil && IsRelevantGitHubRepo(found, prod.WFN, prod.Title) {
 			repo = found
 		}
 	}
@@ -360,10 +363,14 @@ func (m *GitHubMiner) discoverRepoPaths(ctx context.Context, repo string) (favs 
 		}
 		lp := strings.ToLower(entry.Path)
 		if strings.Contains(lp, "docs/") || strings.Contains(lp, "doc/") || strings.Contains(lp, "manual/") ||
-			strings.Contains(lp, "website/") || strings.Contains(lp, "site/") || strings.Contains(lp, "gh-pages/") ||
-			strings.Contains(lp, "demo/") || strings.Contains(lp, "sample/") || strings.Contains(lp, "benchmark/") ||
+			strings.Contains(lp, "website/") || strings.Contains(lp, "microsite/") || strings.Contains(lp, "site/") ||
+			strings.Contains(lp, "antora/") || strings.Contains(lp, "gh-pages/") ||
+			strings.Contains(lp, "demo/") || strings.Contains(lp, "sample/") || strings.Contains(lp, "samples/") ||
+			strings.Contains(lp, "benchmark/") || strings.Contains(lp, "deprecated/") ||
 			strings.Contains(lp, "test/") || strings.Contains(lp, "tests/") ||
-			strings.Contains(lp, "example") || strings.Contains(lp, "node_modules/") || strings.Contains(lp, "vendor/") ||
+			strings.Contains(lp, "example") || strings.Contains(lp, "node_modules/") ||
+			strings.Contains(lp, "bower_components/") || strings.Contains(lp, "vendor/") ||
+			strings.Contains(lp, "third_party/") || strings.Contains(lp, "datatables/") ||
 			strings.Contains(lp, "fixtures/") {
 			continue
 		}

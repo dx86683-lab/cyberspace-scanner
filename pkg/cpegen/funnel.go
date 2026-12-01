@@ -172,8 +172,101 @@ func containsAnyToken(s string, tokens []string) bool {
 var githubRepoURLRe = regexp.MustCompile(`(?i)https?://(?:www\.)?github\.com/([a-z0-9_.-]+)/([a-z0-9_.-]+)`)
 var dockerImageURLRe = regexp.MustCompile(`(?i)https?://(?:hub\.docker\.com/(?:r|_)/|ghcr\.io/|quay\.io/)([a-z0-9_./-]+)`)
 
+// nonProductRepoPatterns identifies exploit, PoC, advisory, fuzzing, and pentest aggregator
+// GitHub repositories that frequently appear in NVD CVE references but do not represent the
+// product's own web UI or static assets.
+var nonProductRepoPatterns = []string{
+	"metasploit", "nuclei-templates", "nuclei", "exploit", "cve-", "cve_",
+	"pentest", "poc", "advisories", "advisory-database", "vulhub", "dirtycow",
+	"cvelist", "ghsa", "oss-fuzz", "syzkaller", "security-advisories",
+}
+
+var repoMatchStopWords = map[string]bool{
+	"project": true, "software": true, "server": true, "firmware": true,
+	"web": true, "app": true, "cms": true, "plugin": true, "module": true,
+	"client": true, "system": true, "enterprise": true, "community": true,
+	"edition": true, "open": true, "source": true, "core": true, "cloud": true,
+	"platform": true, "service": true, "services": true, "manager": true,
+	"management": true, "portal": true, "framework": true, "suite": true,
+	"online": true, "official": true, "website": true, "docs": true,
+}
+
+var nonAlphaNumRe = regexp.MustCompile(`[^a-z0-9]+`)
+
+func normalizedIdentifierTokens(s string) map[string]bool {
+	out := make(map[string]bool)
+	for _, tok := range nonAlphaNumRe.Split(strings.ToLower(s), -1) {
+		if len(tok) >= 3 && !repoMatchStopWords[tok] {
+			out[tok] = true
+		}
+	}
+	return out
+}
+
+// IsNonProductGitHubRepo reports whether an "owner/repo" slug belongs to an exploit, PoC,
+// advisory, or fuzzing repository rather than an official product codebase.
+func IsNonProductGitHubRepo(ownerRepo string) bool {
+	slug := strings.ToLower(strings.TrimSpace(ownerRepo))
+	parts := strings.Split(slug, "/")
+	if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+		return true
+	}
+	owner := parts[0]
+	if owner == "advisories" || owner == "cveproject" || owner == "nist" ||
+		owner == "github" || owner == "cna" || owner == "mitre" {
+		return true
+	}
+	for _, pat := range nonProductRepoPatterns {
+		if strings.Contains(slug, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsRelevantGitHubRepo verifies that an "owner/repo" GitHub slug genuinely belongs to the
+// target CPE product (preventing NVD CVE references to upstream dependencies like log4j2/jetty
+// or exploit repos like metasploit-framework from hijacking unrelated product fingerprints).
+func IsRelevantGitHubRepo(ownerRepo string, wfn cpe.WFN, title string) bool {
+	if IsNonProductGitHubRepo(ownerRepo) {
+		return false
+	}
+	parts := strings.Split(strings.ToLower(strings.TrimSpace(ownerRepo)), "/")
+	if len(parts) < 2 {
+		return false
+	}
+	owner, repo := parts[0], parts[1]
+	repoCompact := strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(repo, "-", ""), "_", ""), ".", "")
+	ownerCompact := strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(owner, "-", ""), "_", ""), ".", "")
+
+	prodToks := normalizedIdentifierTokens(wfn.Product)
+	for t := range normalizedIdentifierTokens(title) {
+		prodToks[t] = true
+	}
+	repoToks := normalizedIdentifierTokens(repo)
+	for t := range prodToks {
+		if repoToks[t] {
+			return true
+		}
+		if len(t) >= 4 && strings.Contains(repoCompact, t) {
+			return true
+		}
+	}
+	// Also match compact product slug directly against compact repo or owner (for single-word repos like "sa-token" or "goharbor/harbor").
+	prodCompact := nonAlphaNumRe.ReplaceAllString(strings.ToLower(wfn.Product), "")
+	if len(prodCompact) >= 4 && (strings.Contains(repoCompact, prodCompact) || (len(repoCompact) >= 4 && strings.Contains(prodCompact, repoCompact))) {
+		return true
+	}
+	// When vendor == product (e.g. grafana:grafana, ruoyi:ruoyi), owner matching product is also strong evidence.
+	vendCompact := nonAlphaNumRe.ReplaceAllString(strings.ToLower(wfn.Vendor), "")
+	if len(prodCompact) >= 4 && vendCompact == prodCompact && strings.Contains(ownerCompact, prodCompact) {
+		return true
+	}
+	return false
+}
+
 // ExtractGitHubRepo pulls a canonical "owner/repo" slug from reference URLs, skipping
-// advisory-only repositories (e.g. github/advisory-database, cveproject/cvelist).
+// advisory, PoC, exploit, and fuzzing repositories.
 func ExtractGitHubRepo(refs []string) string {
 	for _, r := range refs {
 		m := githubRepoURLRe.FindStringSubmatch(r)
@@ -185,13 +278,11 @@ func ExtractGitHubRepo(refs []string) string {
 		if owner == "" || repo == "" {
 			continue
 		}
-		// Skip meta/advisory/PoC aggregator orgs that aren't the product's official source repo.
-		if owner == "advisories" || owner == "cveproject" || owner == "nist" ||
-			owner == "github" || owner == "cna" || owner == "mitre" ||
-			strings.Contains(repo, "cve-") || strings.Contains(repo, "poc") || strings.Contains(repo, "exploit") {
+		slug := owner + "/" + repo
+		if IsNonProductGitHubRepo(slug) {
 			continue
 		}
-		return owner + "/" + repo
+		return slug
 	}
 	return ""
 }

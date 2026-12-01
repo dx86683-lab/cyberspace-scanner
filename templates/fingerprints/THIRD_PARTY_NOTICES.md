@@ -14,3 +14,7 @@ from the following permissive open-source (MIT-licensed) fingerprint repositorie
    - Usage: Passive root-path HTTP `word`, `regex` (RE2-verified), and MurmurHash3 `favicon` hash matchers (Nuclei template format).
 
 All bundled rules in this repository are strictly derived from permissive open-source licenses or clean-room authoring.
+
+## Clean-Room Automated CPE 2.3 Fingerprint Packs
+
+- `templates/fingerprints/cpe_auto_gold.jsonl` (4,107 rules) and `templates/fingerprints/cpe_auto_silver.jsonl` (971 rules) are clean-room generated under **Apache-2.0** by `scanner cpe-crawl` using public **CISA KEV** & **NIST NVD 2.0** metadata, official open-source repository static assets (with repository-relevance verification), LLM synthesis, negative-corpus false-positive gating (`<= 0.1%` FP), and hardware-family signature deduplication.

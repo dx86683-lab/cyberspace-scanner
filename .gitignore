@@ -14,5 +14,7 @@
 .vscode/
 .DS_Store
 
-# Keep curated permissive open-source fingerprint packs tracked
+# Keep curated permissive open-source & clean-room generated fingerprint packs tracked
 !templates/fingerprints/oss_community.jsonl
+!templates/fingerprints/cpe_auto_gold.jsonl
+!templates/fingerprints/cpe_auto_silver.jsonl
