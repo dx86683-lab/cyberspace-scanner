@@ -176,10 +176,11 @@ func (g *NegativeCorpusGate) Evaluate(rule dsl.Rule, targetCPE cpe.WFN, positive
 				v.RejectionNote = append(v.RejectionNote, fmt.Sprintf("matcher[%d]: generic low-entropy token %q", idx, tok))
 				continue
 			}
-			if f == "body" && len(lt) < 6 && !strings.ContainsAny(lt, "<>=/._-:") {
-				if !isAndLogic || len(rule.Matchers) < 2 {
+			if f == "body" && (!isAndLogic || len(rule.Matchers) < 2) {
+				unstructured := !strings.ContainsAny(lt, "<>=/._-: ")
+				if (len(lt) < 12 && unstructured) || (unstructured && lt == targetVendLower) {
 					v.Passed = false
-					v.RejectionNote = append(v.RejectionNote, fmt.Sprintf("matcher[%d]: body token %q too short/unstructured for standalone OR match", idx, tok))
+					v.RejectionNote = append(v.RejectionNote, fmt.Sprintf("matcher[%d]: body token %q too short/unstructured for standalone OR match (use structured path/DOM marker or AND condition)", idx, tok))
 					continue
 				}
 			}

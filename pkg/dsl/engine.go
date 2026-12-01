@@ -113,8 +113,10 @@ type Engine struct {
 	certAC    *AhoCorasick
 	anyAC     *AhoCorasick
 
-	unanchored  []int
-	scratchPool sync.Pool
+	unanchored    []int
+	cpeVPIndex    map[string][]int // "part:vendor:product" & "*:vendor:product" -> rule indices
+	prodNameIndex map[string][]int // normalized lowercase product name -> rule indices
+	scratchPool   sync.Pool
 }
 
 // commonBoilerplate penalizes low-entropy HTTP/protocol tokens during fast_pattern selection.
@@ -141,6 +143,8 @@ func NewEngine(rules []Rule) (*Engine, error) {
 		bannerAC:        NewAhoCorasick(),
 		certAC:          NewAhoCorasick(),
 		anyAC:           NewAhoCorasick(),
+		cpeVPIndex:      make(map[string][]int, len(rules)/2),
+		prodNameIndex:   make(map[string][]int, len(rules)),
 	}
 
 	// Pass 1: parse Rule.Expr ASTs once and count corpus-wide literal document frequency (DF)
@@ -415,6 +419,20 @@ func NewEngine(rules []Rule) (*Engine, error) {
 		eng.rules = append(eng.rules, cr)
 		if !anchored {
 			eng.unanchored = append(eng.unanchored, ruleIdx)
+		}
+		if r.CPE != "" {
+			if rw, perr := cpe.Parse(strings.ReplaceAll(r.CPE, "${version}", "*")); perr == nil && rw.Product != "" && rw.Product != "*" {
+				kExact := rw.Part + ":" + rw.Vendor + ":" + rw.Product
+				eng.cpeVPIndex[kExact] = append(eng.cpeVPIndex[kExact], ruleIdx)
+				kAnyPart := "*:" + rw.Vendor + ":" + rw.Product
+				eng.cpeVPIndex[kAnyPart] = append(eng.cpeVPIndex[kAnyPart], ruleIdx)
+			}
+		}
+		if lp := strings.ToLower(strings.TrimSpace(r.Product)); lp != "" {
+			eng.prodNameIndex[lp] = append(eng.prodNameIndex[lp], ruleIdx)
+			if norm := strings.ReplaceAll(strings.ReplaceAll(lp, "-", " "), "_", " "); norm != lp {
+				eng.prodNameIndex[norm] = append(eng.prodNameIndex[norm], ruleIdx)
+			}
 		}
 	}
 
@@ -787,6 +805,34 @@ func (e *Engine) RuleCount() int {
 
 // FindRulesByCPE returns loaded fingerprint rules matching the given CPE 2.3 WFN
 // (via exact CPE 2.3 attribute match or normalized vendor/product lookup).
+// HasRuleForCPE checks in O(1) time whether the loaded Engine already has a rule covering
+// target's canonical (part, vendor, product) or normalized product name.
+func (e *Engine) HasRuleForCPE(target cpe.WFN) bool {
+	if e == nil {
+		return false
+	}
+	if target.Vendor != "" && target.Vendor != "*" && target.Product != "" && target.Product != "*" {
+		if len(e.cpeVPIndex[target.Part+":"+target.Vendor+":"+target.Product]) > 0 {
+			return true
+		}
+		if len(e.cpeVPIndex["*:"+target.Vendor+":"+target.Product]) > 0 {
+			return true
+		}
+	}
+	wantProd := strings.ReplaceAll(strings.ReplaceAll(strings.ToLower(target.Product), "_", " "), "-", " ")
+	if wantProd != "" && wantProd != "*" {
+		if len(e.prodNameIndex[wantProd]) > 0 {
+			return true
+		}
+		wantVend := strings.ReplaceAll(strings.ReplaceAll(strings.ToLower(target.Vendor), "_", " "), "-", " ")
+		if wantVend != "" && wantVend != "*" && len(e.prodNameIndex[wantVend+" "+wantProd]) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// FindRulesByCPE returns loaded rules matching target CPE 2.3 (O(1) exact index first, then fuzzy product match).
 func (e *Engine) FindRulesByCPE(target cpe.WFN, limit int) []Rule {
 	if e == nil {
 		return nil
@@ -794,30 +840,29 @@ func (e *Engine) FindRulesByCPE(target cpe.WFN, limit int) []Rule {
 	if limit <= 0 {
 		limit = 50
 	}
-	wantProd := strings.ReplaceAll(strings.ToLower(target.Product), "_", " ")
-	wantVend := strings.ReplaceAll(strings.ToLower(target.Vendor), "_", " ")
-
+	seen := make(map[int]bool, 8)
 	var exact []Rule
-	var fuzzy []Rule
-	for i := range e.rules {
-		r := e.rules[i].rule
-		if r.CPE != "" {
-			if rw, err := cpe.Parse(strings.ReplaceAll(r.CPE, "${version}", "*")); err == nil {
-				pat := cpe.WFN{Part: rw.Part, Vendor: rw.Vendor, Product: rw.Product, Version: "*"}
-				tgt := cpe.WFN{Part: target.Part, Vendor: target.Vendor, Product: target.Product, Version: "*"}
-				if pat.Match(tgt) || tgt.Match(pat) {
-					exact = append(exact, r)
-					continue
-				}
+	addIdx := func(dst *[]Rule, idxs []int) {
+		for _, idx := range idxs {
+			if !seen[idx] {
+				seen[idx] = true
+				*dst = append(*dst, e.rules[idx].rule)
 			}
 		}
-		if wantProd != "" && wantProd != "*" {
-			lp := strings.ToLower(r.Product)
-			lpNorm := strings.ReplaceAll(lp, "-", " ")
-			if lp == wantProd || lpNorm == wantProd ||
-				(wantVend != "" && wantVend != "*" && strings.Contains(lpNorm, wantVend) && strings.Contains(lpNorm, wantProd)) {
-				fuzzy = append(fuzzy, r)
-			}
+	}
+	if target.Vendor != "" && target.Vendor != "*" && target.Product != "" && target.Product != "*" {
+		addIdx(&exact, e.cpeVPIndex[target.Part+":"+target.Vendor+":"+target.Product])
+		if target.Part == "*" {
+			addIdx(&exact, e.cpeVPIndex["*:"+target.Vendor+":"+target.Product])
+		}
+	}
+	wantProd := strings.ReplaceAll(strings.ReplaceAll(strings.ToLower(target.Product), "_", " "), "-", " ")
+	wantVend := strings.ReplaceAll(strings.ReplaceAll(strings.ToLower(target.Vendor), "_", " "), "-", " ")
+	var fuzzy []Rule
+	if wantProd != "" && wantProd != "*" {
+		addIdx(&fuzzy, e.prodNameIndex[wantProd])
+		if wantVend != "" && wantVend != "*" {
+			addIdx(&fuzzy, e.prodNameIndex[wantVend+" "+wantProd])
 		}
 	}
 	out := append(exact, fuzzy...)

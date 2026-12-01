@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -1138,12 +1139,13 @@ func cmdCPECrawl(args []string) int {
 	githubSearch := fs.Bool("github-search", true, "fallback to GitHub Search API when CPE lacks an explicit GitHub reference")
 	enableDocker := fs.Bool("enable-docker", false, "enable Stage 2B ephemeral loopback-only Docker sandbox prober")
 	dockerWorkers := fs.Int("docker-workers", 3, "concurrent Docker sandbox containers when --enable-docker is set")
-	llmProvider := fs.String("llm-provider", "auto", "Stage 2C LLM protocol: auto|vertex|openai (auto detects AQ.* Vertex AI keys)")
+	llmProvider := fs.String("llm-provider", "auto", "Stage 2C LLM protocol: auto|vertex|openai|deepseek")
 	llmBaseURL := fs.String("llm-base-url", "", "Stage 2C LLM endpoint base URL (or LLM_BASE_URL env)")
 	llmAPIKey := fs.String("llm-api-key", "", "Stage 2C LLM API key (or LLM_API_KEY env)")
-	llmModel := fs.String("llm-model", "", "Stage 2C primary model (default gemini-3.8-flash for Vertex; or LLM_MODEL env)")
-	llmUpgradeModel := fs.String("llm-upgrade-model", "", "optional Stage 2C frontier escalation model on KEV/rejected drafts (e.g. gemini-4-argon; or LLM_UPGRADE_MODEL env)")
+	llmModel := fs.String("llm-model", "", "Stage 2C primary model (e.g. deepseek-flash, gemini-3.8-flash; or LLM_MODEL env)")
+	llmUpgradeModel := fs.String("llm-upgrade-model", "", "optional Stage 2C frontier escalation model on KEV/rejected drafts (e.g. deepseek-v4-pro, gemini-4-argon; or LLM_UPGRADE_MODEL env)")
 	llmProject := fs.String("llm-project", "", "optional GCP project number/ID for Vertex global models (auto-discovered if omitted; or LLM_PROJECT env)")
+	llmQPS := fs.Float64("llm-qps", 0, "optional Stage 2C LLM client rate limit in requests/sec (0 = unlimited; or LLM_QPS env)")
 	llmTest := fs.Bool("llm-test", false, "test Stage 2C LLM connectivity (primary + optional upgrade model) and exit")
 	negCorpus := fs.String("neg-corpus", "", "optional scanned assets.jsonl negative corpus to augment built-in 36-specimen FP gate")
 	maxFPRate := fs.Float64("max-fp-rate", 0.001, "maximum tolerated false-positive rate on external negative corpus (default 0.001 = 0.1%)")
@@ -1180,6 +1182,11 @@ func cmdCPECrawl(args []string) int {
 	if *llmProvider == "auto" && os.Getenv("LLM_PROVIDER") != "" {
 		*llmProvider = os.Getenv("LLM_PROVIDER")
 	}
+	if *llmQPS == 0 && os.Getenv("LLM_QPS") != "" {
+		if q, qerr := strconv.ParseFloat(strings.TrimSpace(os.Getenv("LLM_QPS")), 64); qerr == nil && q > 0 {
+			*llmQPS = q
+		}
+	}
 
 	llmCfg := cpegen.LLMConfig{
 		Provider:     *llmProvider,
@@ -1188,6 +1195,7 @@ func cmdCPECrawl(args []string) int {
 		Model:        *llmModel,
 		UpgradeModel: *llmUpgradeModel,
 		ProjectID:    *llmProject,
+		QPS:          *llmQPS,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

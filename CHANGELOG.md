@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.4.1 (2026-11-30)
+
+### Added & Improved
+- **DeepSeek Native Preset & Prefix-Cache Clean Prompt (`pkg/cpegen/miners.go`)**: Added `--llm-provider=deepseek` preset (`deepseek-flash` + optional `deepseek-v4-pro` escalation), separated static `system` prompt from minimal IT-catalog `user` prompt (stripping all CVE/vulnerability text for strict policy compliance and automatic prompt prefix caching), added `--llm-qps` smooth client-side rate limiter, and added an immediate `HTTP 401/402/403` fatal circuit breaker (`ErrLLMFatal`).
+- **O(1) CPE Coverage Index (`pkg/dsl/engine.go`)**: Added pre-indexed `cpeVPIndex` & `prodNameIndex` (`HasRuleForCPE` / `FindRulesByCPE`), eliminating `O(N*M)` linear scans when deduplicating 70K+ NIST CPE candidates against 10K+ loaded rules (>180x faster funnel startup).
+- **Tighter Stage 1 / 2A / 3 Precision Filters (`pkg/cpegen/{funnel,miners,fp_gate}.go`)**: Filtered client-side JS/NPM libraries from the network-exposable funnel, excluded documentation/guide/HTML-entity titles in Stage 2A GitHub mining, and rejected unstructured single-word `body` tokens under `OR` logic in `NegativeCorpusGate`.
+
 ## v1.4.0 (2026-11-28)
 
 ### Added

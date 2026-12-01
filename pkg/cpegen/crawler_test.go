@@ -3,6 +3,7 @@ package cpegen
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -327,5 +328,58 @@ func TestLLMMinerVertexAutoGlobalAndTieredUpgrade(t *testing.T) {
 	}, nil)
 	if err != nil || rep3.ResumedSkipped != 1 || rep3.Processed != 0 {
 		t.Fatalf("expected resume to skip completed product, got %+v err=%v", rep3, err)
+	}
+}
+
+func TestLLMMinerCleanPromptAndFatalCircuitBreaker(t *testing.T) {
+	// 1. Verify buildLLMUserPrompt strips CVE IDs and vulnerability descriptions completely.
+	wfn, _ := cpe.Parse("cpe:2.3:a:acme:portal:*")
+	prod := CPEProduct{
+		Key:           wfn.VendorProductKey(),
+		CPE:           wfn.String(),
+		WFN:           wfn,
+		Title:         "Acme Portal",
+		Category:      "web-app",
+		Protocol:      "http",
+		CVEs:          []string{"CVE-2025-99999"},
+		SampleSummary: "Critical RCE authentication bypass exploit allows remote attacker execution.",
+	}
+	up := buildLLMUserPrompt(prod, nil)
+	if strings.Contains(up, "CVE-2025-99999") || strings.Contains(strings.ToLower(up), "exploit") || strings.Contains(strings.ToLower(up), "rce") {
+		t.Fatalf("LLM user prompt leaked CVE/vulnerability terms: %s", up)
+	}
+
+	// 2. Verify deepseek preset and fatal 402/401 circuit breaker stops after 1st fatal HTTP call.
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusPaymentRequired)
+		_, _ = w.Write([]byte(`{"error":{"message":"Insufficient Balance"}}`))
+	}))
+	defer srv.Close()
+
+	miner := NewLLMMiner(LLMConfig{
+		Provider: "deepseek",
+		BaseURL:  srv.URL,
+		APIKey:   "sk-test-deepseek",
+	})
+	if miner.PrimaryModel() != "deepseek-flash" || miner.Provider() != "openai" {
+		t.Fatalf("unexpected deepseek preset: provider=%s model=%s", miner.Provider(), miner.PrimaryModel())
+	}
+
+	_, err := miner.Mine(context.Background(), prod, "", nil)
+	if !errors.Is(err, ErrLLMFatal) {
+		t.Fatalf("expected ErrLLMFatal on HTTP 402, got %v", err)
+	}
+	if miner.Enabled() {
+		t.Fatal("expected circuit breaker to disable miner after HTTP 402")
+	}
+	if tripped, _ := miner.IsTripped(); !tripped {
+		t.Fatal("expected IsTripped() == true after HTTP 402")
+	}
+	// Subsequent calls MUST NOT hit the HTTP server.
+	_, _ = miner.Mine(context.Background(), prod, "", nil)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 HTTP call before circuit breaker stopped traffic, got %d", got)
 	}
 }

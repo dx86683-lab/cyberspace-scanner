@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -191,8 +192,9 @@ func RunCrawlPipeline(ctx context.Context, cfg CrawlConfig, existingEng *dsl.Eng
 	}
 
 	var (
-		writeMu       sync.Mutex
-		processedCnt  atomic.Int64
+		writeMu        sync.Mutex
+		tripLogOnce    sync.Once
+		processedCnt   atomic.Int64
 		passedCnt     atomic.Int64
 		passedGH      atomic.Int64
 		passedDocker  atomic.Int64
@@ -279,22 +281,31 @@ func RunCrawlPipeline(ctx context.Context, cfg CrawlConfig, existingEng *dsl.Eng
 			}
 		}
 
-		// Stage 2C: Dual-protocol LLM synthesis (Vertex AI Express / OpenAI) + frontier upgrade on rejection.
+		// Stage 2C: Dual-protocol LLM synthesis (Vertex AI Express / OpenAI / DeepSeek) + frontier upgrade on rejection.
 		if llmMiner.Enabled() && ctx.Err() == nil {
 			cand, err := llmMiner.Mine(ctx, prod, "", nil)
 			if err != nil {
 				lastErr = err
+				if errors.Is(err, ErrLLMFatal) {
+					tripLogOnce.Do(func() {
+						logf("[crawler] LLM CIRCUIT BREAKER TRIPPED (stopping further Stage 2C calls): %v", err)
+					})
+				}
 			} else if cand != nil {
 				if tryCandidate(cand) {
 					goto commit
 				}
-				// Tiered escalation: retry ONCE with frontier upgrade model (e.g. gemini-4-argon)
+				// Tiered escalation: retry ONCE with frontier upgrade model (e.g. deepseek-v4-pro / gemini-4-argon)
 				// for KEV/high-CVSS products whose primary draft failed the FP gate.
-				if llmMiner.UpgradeModel() != "" && (prod.KEVCount > 0 || prod.MaxCVSS >= 8.0) && ctx.Err() == nil {
+				if llmMiner.UpgradeModel() != "" && (prod.KEVCount > 0 || prod.MaxCVSS >= 8.0) && llmMiner.Enabled() && ctx.Err() == nil {
 					if upgCand, uerr := llmMiner.Mine(ctx, prod, llmMiner.UpgradeModel(), bestVerdict.RejectionNote); uerr == nil && upgCand != nil {
 						if tryCandidate(upgCand) {
 							goto commit
 						}
+					} else if errors.Is(uerr, ErrLLMFatal) {
+						tripLogOnce.Do(func() {
+							logf("[crawler] LLM CIRCUIT BREAKER TRIPPED (stopping further Stage 2C calls): %v", uerr)
+						})
 					}
 				}
 			}

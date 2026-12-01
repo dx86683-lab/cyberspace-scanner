@@ -77,6 +77,9 @@ var nonNetworkProductTokens = []string{
 	"libpng", "libjpeg", "libtiff", "libxml2", "zlib", "glibc", "musl", "sqlite",
 	"openssl", "mbed_tls", "wolfssl", "curl", "wget", "tar", "gzip", "bzip2", "xz",
 	"python", "perl", "ruby", "openjdk", "jdk", "jre", "gcc", "llvm", "clang", "rustc",
+	"dompurify", "underscore", "lodash", "jquery", "webpack", "babel", "eslint", "prettier",
+	"react-dev-utils", "storybook", "moment", "axios", "handlebars", "marked", "rollup",
+	"vite", "postcss", "tailwindcss", "swfupload",
 }
 
 // networkPositiveTokens strongly indicate remotely observable network software/appliances.
@@ -723,7 +726,7 @@ func CollectCandidates(ctx context.Context, cfg FunnelConfig, existingEng *dsl.E
 			continue
 		}
 		if !cfg.IncludeExisting && existingEng != nil {
-			if existing := existingEng.FindRulesByCPE(p.WFN, 1); len(existing) > 0 {
+			if existingEng.HasRuleForCPE(p.WFN) {
 				skippedExisting++
 				continue
 			}
