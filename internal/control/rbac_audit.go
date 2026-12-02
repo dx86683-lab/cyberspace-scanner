@@ -1,6 +1,7 @@
 package control
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
@@ -11,6 +12,22 @@ import (
 	"sync"
 	"time"
 )
+
+type principalContextKey struct{}
+
+// WithPrincipal attaches an authenticated APIPrincipal to ctx for downstream handlers and tenancy enforcement.
+func WithPrincipal(ctx context.Context, p APIPrincipal) context.Context {
+	return context.WithValue(ctx, principalContextKey{}, p)
+}
+
+// PrincipalFromContext retrieves the authenticated APIPrincipal from ctx if present.
+func PrincipalFromContext(ctx context.Context) (APIPrincipal, bool) {
+	if ctx == nil {
+		return APIPrincipal{}, false
+	}
+	p, ok := ctx.Value(principalContextKey{}).(APIPrincipal)
+	return p, ok
+}
 
 // Role defines multi-tenant RBAC permission levels.
 type Role string
@@ -109,45 +126,58 @@ func (m *RBACManager) LoadKeySpecs(spec string) error {
 	if spec == "" {
 		return nil
 	}
-	added := 0
-	for _, raw := range strings.Split(spec, ",") {
+	type pendingKey struct {
+		name   string
+		role   Role
+		secret string
+		tenant string
+	}
+	var staged []pendingKey
+	for idx, raw := range strings.Split(spec, ",") {
 		s := strings.TrimSpace(raw)
 		if s == "" {
 			continue
 		}
-		// Check "role:secret" first (allows colons inside secret!)
+		entryNum := idx + 1
+		// Check "role:secret" first (allows colons inside secret!).
+		// Never include raw spec or secret material in validation error messages.
 		colon1 := strings.IndexByte(s, ':')
 		if colon1 <= 0 || colon1 == len(s)-1 {
-			return fmt.Errorf("invalid RBAC key spec %q: expected role:secret or name:role:secret", s)
+			return fmt.Errorf("invalid RBAC key spec at entry #%d: expected role:secret or tenant:role:secret", entryNum)
 		}
-		first := s[:colon1]
+		first := strings.TrimSpace(s[:colon1])
 		rest := s[colon1+1:]
 		if r, ok := isValidRole(first); ok {
 			if strings.TrimSpace(rest) == "" {
-				return fmt.Errorf("empty secret for RBAC role %q", first)
+				return fmt.Errorf("empty secret in RBAC key spec at entry #%d for role %q", entryNum, first)
 			}
-			m.AddKey(string(r), r, rest, "")
-			added++
+			staged = append(staged, pendingKey{name: string(r), role: r, secret: rest})
 			continue
 		}
-		// Otherwise "name:role:secret"
+		// Otherwise "tenant:role:secret"
+		if first == "" {
+			return fmt.Errorf("empty tenant in RBAC key spec at entry #%d", entryNum)
+		}
 		colon2 := strings.IndexByte(rest, ':')
 		if colon2 <= 0 || colon2 == len(rest)-1 {
-			return fmt.Errorf("invalid RBAC key spec %q: unknown role %q", s, first)
+			return fmt.Errorf("invalid RBAC key spec at entry #%d: malformed tenant:role:secret syntax", entryNum)
 		}
-		r, ok := isValidRole(rest[:colon2])
+		roleToken := strings.TrimSpace(rest[:colon2])
+		r, ok := isValidRole(roleToken)
 		if !ok {
-			return fmt.Errorf("invalid RBAC role %q in spec %q (want admin|operator|viewer)", rest[:colon2], s)
+			return fmt.Errorf("invalid RBAC role at entry #%d (want admin|operator|viewer)", entryNum)
 		}
 		secret := rest[colon2+1:]
 		if strings.TrimSpace(secret) == "" {
-			return fmt.Errorf("empty secret for RBAC principal %q", first)
+			return fmt.Errorf("empty secret in RBAC key spec at entry #%d", entryNum)
 		}
-		m.AddKey(first, r, secret, first)
-		added++
+		staged = append(staged, pendingKey{name: first, role: r, secret: secret, tenant: first})
 	}
-	if added == 0 {
+	if len(staged) == 0 {
 		return fmt.Errorf("RBAC key spec produced 0 valid keys")
+	}
+	for _, k := range staged {
+		m.AddKey(k.name, k.role, k.secret, k.tenant)
 	}
 	return nil
 }
@@ -235,23 +265,29 @@ func (m *RBACManager) RecordAudit(e AuditEntry) {
 
 // RecentAudit returns up to limit most recent audit log entries (newest first).
 func (m *RBACManager) RecentAudit(limit int) []AuditEntry {
+	return m.RecentAuditForTenant("", limit)
+}
+
+// RecentAuditForTenant returns up to limit most recent audit log entries for tenant (newest first),
+// filtering by tenant BEFORE truncating to limit so cross-tenant traffic never hides a tenant's logs.
+func (m *RBACManager) RecentAuditForTenant(tenant string, limit int) []AuditEntry {
 	if m == nil {
 		return nil
 	}
 	if limit <= 0 || limit > 1000 {
 		limit = 200
 	}
+	tenant = strings.TrimSpace(tenant)
 	m.auditMu.Lock()
 	defer m.auditMu.Unlock()
-	n := len(m.audit)
-	if n == 0 {
+	if len(m.audit) == 0 {
 		return nil
 	}
-	if n > limit {
-		n = limit
-	}
-	out := make([]AuditEntry, 0, n)
-	for i := len(m.audit) - 1; i >= len(m.audit)-n; i-- {
+	out := make([]AuditEntry, 0, min(len(m.audit), limit))
+	for i := len(m.audit) - 1; i >= 0 && len(out) < limit; i-- {
+		if tenant != "" && m.audit[i].Tenant != tenant {
+			continue
+		}
 		out = append(out, m.audit[i])
 	}
 	return out
@@ -259,10 +295,18 @@ func (m *RBACManager) RecentAudit(limit int) []AuditEntry {
 
 type statusCaptureWriter struct {
 	http.ResponseWriter
-	status int
+	status      int
+	wroteHeader bool
 }
 
 func (w *statusCaptureWriter) WriteHeader(code int) {
-	w.status = code
+	if !w.wroteHeader {
+		w.status = code
+		w.wroteHeader = true
+	}
 	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusCaptureWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }

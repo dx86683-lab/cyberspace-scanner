@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
+	"regexp/syntax"
 	"strconv"
 	"strings"
 	"time"
@@ -39,7 +40,7 @@ type EvalContext struct {
 	lowerBody string
 
 	hasHeaders   bool
-	lowerHeaders string
+	lowerHeaders []string
 
 	hasProto   bool
 	lowerProto string
@@ -90,17 +91,14 @@ func (c *EvalContext) body() string {
 	return c.lowerBody
 }
 
-func (c *EvalContext) headers() string {
+func (c *EvalContext) headerLines() []string {
 	if !c.hasHeaders {
 		if c.Asset.HTTP != nil && len(c.Asset.HTTP.Headers) > 0 {
-			var sb strings.Builder
+			lines := make([]string, 0, len(c.Asset.HTTP.Headers))
 			for k, v := range c.Asset.HTTP.Headers {
-				sb.WriteString(strings.ToLower(k))
-				sb.WriteString(": ")
-				sb.WriteString(strings.ToLower(v))
-				sb.WriteByte('\n')
+				lines = append(lines, strings.ToLower(k)+": "+strings.ToLower(v))
 			}
-			c.lowerHeaders = sb.String()
+			c.lowerHeaders = lines
 		}
 		c.hasHeaders = true
 	}
@@ -142,7 +140,7 @@ type PositivePred struct {
 
 func isAnchorableField(field string) bool {
 	switch field {
-	case "banner", "body", "title", "header", "server", "cert",
+	case "banner", "body", "title", "header", "headers", "server", "cert",
 		"icon_hash", "dom_hash", "body_hash", "header_hash", "jarm", "ja4s":
 		return true
 	}
@@ -370,19 +368,25 @@ func evalPositiveCached(ctx *EvalContext, field, val, lv string, exact bool) boo
 			return strings.TrimSpace(ctx.server()) == lv
 		}
 		return strings.Contains(ctx.server(), lv)
-	case "header":
+	case "header", "headers":
 		if a.HTTP == nil {
 			return false
 		}
+		lines := ctx.headerLines()
 		if exact {
-			for k, v := range a.HTTP.Headers {
-				if strings.TrimSpace(strings.ToLower(k+": "+v)) == lv {
+			for _, line := range lines {
+				if strings.TrimSpace(line) == lv {
 					return true
 				}
 			}
 			return false
 		}
-		return strings.Contains(ctx.headers(), lv)
+		for _, line := range lines {
+			if strings.Contains(line, lv) {
+				return true
+			}
+		}
+		return false
 	case "protocol", "proto":
 		return ctx.proto() == lv
 	case "port":
@@ -393,7 +397,15 @@ func evalPositiveCached(ctx *EvalContext, field, val, lv string, exact bool) boo
 		}
 		subj, iss := ctx.cert()
 		if exact {
-			return subj == lv || iss == lv
+			if strings.TrimSpace(subj) == lv || strings.TrimSpace(iss) == lv {
+				return true
+			}
+			for _, san := range a.TLS.SANs {
+				if strings.TrimSpace(strings.ToLower(san)) == lv {
+					return true
+				}
+			}
+			return false
 		}
 		if strings.Contains(subj, lv) || strings.Contains(iss, lv) {
 			return true
@@ -409,17 +421,27 @@ func evalPositiveCached(ctx *EvalContext, field, val, lv string, exact bool) boo
 	}
 }
 
+func matchNoneESQuery() map[string]any {
+	return map[string]any{
+		"bool": map[string]any{
+			"must_not": []map[string]any{{"match_all": map[string]any{}}},
+		},
+	}
+}
+
 func (p *predExpr) ToESQuery() map[string]any {
 	if p.op == ">" || p.op == ">=" || p.op == "<" || p.op == "<=" {
 		return rangeToESQuery(p.field, p.op, p.value)
 	}
-	if p.op == "*=" {
+	var pos map[string]any
+	switch p.op {
+	case "*=":
 		return wildcardToESQuery(p.field, p.value)
-	}
-	if p.op == "~=" {
+	case "~=":
 		return regexToESQuery(p.field, p.value)
+	default:
+		pos = predToESPositive(p.field, p.value, p.exact)
 	}
-	pos := predToESPositive(p.field, p.value, p.exact)
 	if p.negate {
 		return map[string]any{
 			"bool": map[string]any{
@@ -442,24 +464,46 @@ func esFieldForOp(field string) string {
 		return "vulns.cvss"
 	case "cert_expiring_days":
 		return "tls.expiring_days"
+	case "transport":
+		return "transport"
+	case "protocol", "proto":
+		return "protocol"
 	case "title":
 		return "http.title.keyword"
 	case "server":
 		return "http.server.keyword"
-	case "banner", "header":
+	case "banner":
 		return "banner.keyword"
+	case "header", "headers":
+		return "http.headers_text.keyword"
+	case "meta_generator":
+		return "http.meta_generator.keyword"
 	case "body":
-		return "http.body_preview"
+		return "http.body_preview.keyword"
 	case "product", "app":
 		return "fingerprints.product.keyword"
+	case "version":
+		return "fingerprints.version"
 	case "sni":
 		return "sni"
 	case "icp":
 		return "http.icp"
+	case "icon_hash":
+		return "http.favicon_hash"
+	case "dom_hash":
+		return "http.dom_hash"
+	case "body_hash":
+		return "http.body_mmh3"
+	case "header_hash":
+		return "http.header_hash"
 	case "dom_simhash":
 		return "http.dom_simhash"
 	case "icon_phash":
 		return "http.favicon_phash"
+	case "waf":
+		return "http.waf"
+	case "cdn":
+		return "http.cdn"
 	case "hassh":
 		return "ssh.hassh"
 	case "smb_domain":
@@ -467,9 +511,9 @@ func esFieldForOp(field string) string {
 	case "smb_os":
 		return "smb.os_version"
 	case "ics_vendor":
-		return "ics.vendor"
+		return "ics.vendor.keyword"
 	case "ics_model":
-		return "ics.model"
+		return "ics.model.keyword"
 	case "ja4ts":
 		return "tcp.ja4ts"
 	case "tcp_os", "os":
@@ -482,8 +526,37 @@ func esFieldForOp(field string) string {
 		return "vantage_id"
 	case "entity_id":
 		return "entity_id"
+	case "country":
+		return "geo.country"
+	case "region":
+		return "geo.region.keyword"
+	case "city":
+		return "geo.city.keyword"
+	case "asn":
+		return "geo.asn"
+	case "org":
+		return "geo.org.keyword"
+	case "cloud":
+		return "geo.cloud_provider"
+	case "cve":
+		return "vulns.cve"
+	case "cpe":
+		return "cpes"
+	case "tag":
+		return "tags"
+	case "risk":
+		return "risk.level"
+	case "jarm":
+		return "tls.jarm"
+	case "ja4s":
+		return "tls.ja4s"
+	case "cert_sha256":
+		return "tls.cert_sha256"
+	case "serial":
+		return "tls.serial_number"
 	default:
-		return field
+		// Unknown explicit field names fail closed instead of querying raw unmapped OpenSearch fields.
+		return ""
 	}
 }
 
@@ -498,39 +571,286 @@ func rangeToESQuery(field, op, val string) map[string]any {
 		esOp = "lte"
 	}
 	esField := esFieldForOp(field)
+	if esField == "" {
+		return matchNoneESQuery()
+	}
 	if n, err := strconv.ParseFloat(val, 64); err == nil {
 		return map[string]any{"range": map[string]any{esField: map[string]any{esOp: n}}}
 	}
 	return map[string]any{"range": map[string]any{esField: map[string]any{esOp: val}}}
 }
 
-func wildcardToESQuery(field, val string) map[string]any {
-	return map[string]any{"wildcard": map[string]any{esFieldForOp(field): map[string]any{"value": val, "case_insensitive": true}}}
+func esFieldsForMultiOp(field string) []string {
+	switch field {
+	case "cert":
+		return []string{"tls.subject.keyword", "tls.issuer.keyword", "tls.sans"}
+	case "smb_domain":
+		return []string{"smb.dns_domain", "smb.netbios_domain"}
+	case "host":
+		// OpenSearch rejects wildcard/regexp queries against type:"ip"; scope pattern ops to sni.
+		return []string{"sni"}
+	case "ics_model":
+		return []string{"ics.model.keyword", "ics.product_name.keyword", "ics.module.keyword"}
+	case "cert_lint":
+		return []string{"tls.lint_warnings", "tls.lint_errors"}
+	default:
+		if f := esFieldForOp(field); f != "" {
+			return []string{f}
+		}
+		return nil
+	}
 }
 
-func regexToESQuery(field, val string) map[string]any {
+func escapeESWildcard(s string) string {
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\', '*', '?':
+			sb.WriteByte('\\')
+		}
+		sb.WriteByte(s[i])
+	}
+	return sb.String()
+}
+
+func wildcardToESQuery(field, val string) map[string]any {
+	fields := esFieldsForMultiOp(field)
+	if len(fields) == 0 {
+		return matchNoneESQuery()
+	}
+	if len(fields) == 1 {
+		return map[string]any{"wildcard": map[string]any{fields[0]: map[string]any{"value": val, "case_insensitive": true}}}
+	}
+	should := make([]map[string]any, 0, len(fields))
+	for _, f := range fields {
+		should = append(should, map[string]any{"wildcard": map[string]any{f: map[string]any{"value": val, "case_insensitive": true}}})
+	}
+	return map[string]any{"bool": map[string]any{"should": should, "minimum_should_match": 1}}
+}
+
+func hasUnescapedTrailingDollar(p string) bool {
+	if !strings.HasSuffix(p, "$") {
+		return false
+	}
+	backslashes := 0
+	for i := len(p) - 2; i >= 0 && p[i] == '\\'; i-- {
+		backslashes++
+	}
+	return backslashes%2 == 0
+}
+
+func findCharClassEnd(p string, start int) int {
+	i := start + 1
+	if i < len(p) && p[i] == '^' {
+		i++
+	}
+	if i < len(p) && p[i] == ']' {
+		// A leading ']' right after '[' or '[^' is a literal character in the class.
+		i++
+	}
+	for i < len(p) {
+		if p[i] == '\\' && i+1 < len(p) {
+			i += 2
+			continue
+		}
+		if p[i] == '[' && i+1 < len(p) && p[i+1] == ':' {
+			if closeIdx := strings.Index(p[i+2:], ":]"); closeIdx >= 0 {
+				i = i + 2 + closeIdx + 2
+				continue
+			}
+		}
+		if p[i] == ']' {
+			return i
+		}
+		i++
+	}
+	return -1
+}
+
+func complementRuneRanges(ranges []rune) []rune {
+	var comp []rune
+	cur := rune(0)
+	for i := 0; i+1 < len(ranges); i += 2 {
+		lo, hi := ranges[i], ranges[i+1]
+		if cur < lo {
+			comp = append(comp, cur, lo-1)
+		}
+		if hi == utf8.MaxRune {
+			cur = utf8.MaxRune + 1
+			break
+		}
+		cur = hi + 1
+	}
+	if cur <= utf8.MaxRune {
+		comp = append(comp, cur, utf8.MaxRune)
+	}
+	return comp
+}
+
+func writeLuceneClassRune(sb *strings.Builder, r rune) {
+	switch r {
+	case '\\', '-', ']', '[', '^', '&', '~':
+		sb.WriteByte('\\')
+		sb.WriteRune(r)
+	default:
+		sb.WriteRune(r)
+	}
+}
+
+func formatLuceneCharClass(ranges []rune, negated bool) string {
+	var sb strings.Builder
+	sb.WriteByte('[')
+	if negated {
+		sb.WriteByte('^')
+	}
+	for i := 0; i+1 < len(ranges); i += 2 {
+		lo, hi := ranges[i], ranges[i+1]
+		if lo == hi {
+			writeLuceneClassRune(&sb, lo)
+		} else if hi == lo+1 {
+			writeLuceneClassRune(&sb, lo)
+			writeLuceneClassRune(&sb, hi)
+		} else {
+			writeLuceneClassRune(&sb, lo)
+			sb.WriteByte('-')
+			writeLuceneClassRune(&sb, hi)
+		}
+	}
+	sb.WriteByte(']')
+	return sb.String()
+}
+
+func translateLuceneCharClass(rawClass string) (string, bool) {
+	re, err := syntax.Parse(rawClass, syntax.Perl)
+	if err != nil {
+		return "", false
+	}
+	switch re.Op {
+	case syntax.OpAnyChar:
+		return ".", true
+	case syntax.OpLiteral:
+		if len(re.Rune) == 1 {
+			return formatLuceneCharClass([]rune{re.Rune[0], re.Rune[0]}, false), true
+		}
+		return "", false
+	case syntax.OpCharClass:
+		if len(re.Rune) < 2 {
+			return "", false
+		}
+		if re.Rune[len(re.Rune)-1] == utf8.MaxRune {
+			comp := complementRuneRanges(re.Rune)
+			if len(comp) == 0 {
+				return ".", true
+			}
+			return formatLuceneCharClass(comp, true), true
+		}
+		return formatLuceneCharClass(re.Rune, false), true
+	default:
+		return "", false
+	}
+}
+
+func expandLuceneRegexShortcuts(p string) string {
+	var sb strings.Builder
+	sb.Grow(len(p) + 16)
+	for i := 0; i < len(p); i++ {
+		if p[i] == '[' {
+			if end := findCharClassEnd(p, i); end > i {
+				if translated, ok := translateLuceneCharClass(p[i : end+1]); ok {
+					sb.WriteString(translated)
+					i = end
+					continue
+				}
+			}
+		}
+		if p[i] == '\\' && i+1 < len(p) {
+			switch p[i+1] {
+			case '\\':
+				sb.WriteString(`\\`)
+				i++
+				continue
+			case 'd':
+				sb.WriteString("[0-9]")
+				i++
+				continue
+			case 'D':
+				sb.WriteString("[^0-9]")
+				i++
+				continue
+			case 'w':
+				sb.WriteString("[0-9A-Za-z_]")
+				i++
+				continue
+			case 'W':
+				sb.WriteString("[^0-9A-Za-z_]")
+				i++
+				continue
+			case 's':
+				// Match Go RE2 \s ([\t\n\f\r ]) using raw literal bytes for Lucene RegExp.
+				sb.WriteString("[\t\n\f\r ]")
+				i++
+				continue
+			case 'S':
+				sb.WriteString("[^\t\n\f\r ]")
+				i++
+				continue
+			case 't':
+				sb.WriteByte('\t')
+				i++
+				continue
+			case 'r':
+				sb.WriteByte('\r')
+				i++
+				continue
+			case 'n':
+				sb.WriteByte('\n')
+				i++
+				continue
+			case 'f':
+				sb.WriteByte('\f')
+				i++
+				continue
+			case 'v':
+				sb.WriteByte('\v')
+				i++
+				continue
+			default:
+				sb.WriteByte('\\')
+				sb.WriteByte(p[i+1])
+				i++
+				continue
+			}
+		}
+		sb.WriteByte(p[i])
+	}
+	return sb.String()
+}
+
+func regexClauseForField(esField, val string) map[string]any {
 	// Translate RE2 syntax to Lucene regexp (implicitly full-term anchored, no \d/\w/\s shortcuts).
 	p := val
 	anchoredStart := strings.HasPrefix(p, "^")
 	if anchoredStart {
 		p = p[1:]
 	}
-	anchoredEnd := strings.HasSuffix(p, "$")
+	anchoredEnd := hasUnescapedTrailingDollar(p)
 	if anchoredEnd {
 		p = p[:len(p)-1]
 	}
-	p = strings.ReplaceAll(p, `\d`, `[0-9]`)
-	p = strings.ReplaceAll(p, `\w`, `[A-Za-z0-9_]`)
-	p = strings.ReplaceAll(p, `\s`, `[ \t\r\n]`)
-	if !anchoredStart {
-		p = ".*" + p
-	}
-	if !anchoredEnd {
-		p = p + ".*"
+	p = expandLuceneRegexShortcuts(p)
+	if !anchoredStart || !anchoredEnd {
+		p = "(" + p + ")"
+		if !anchoredStart {
+			p = ".*" + p
+		}
+		if !anchoredEnd {
+			p = p + ".*"
+		}
 	}
 	return map[string]any{
 		"regexp": map[string]any{
-			esFieldForOp(field): map[string]any{
+			esField: map[string]any{
 				"value":                   p,
 				"case_insensitive":        true,
 				"max_determinized_states": 10000,
@@ -539,12 +859,33 @@ func regexToESQuery(field, val string) map[string]any {
 	}
 }
 
+func regexToESQuery(field, val string) map[string]any {
+	fields := esFieldsForMultiOp(field)
+	if len(fields) == 0 {
+		return matchNoneESQuery()
+	}
+	if len(fields) == 1 {
+		return regexClauseForField(fields[0], val)
+	}
+	should := make([]map[string]any, 0, len(fields))
+	for _, f := range fields {
+		should = append(should, regexClauseForField(f, val))
+	}
+	return map[string]any{"bool": map[string]any{"should": should, "minimum_should_match": 1}}
+}
+
 func predToESPositive(field, val string, exact bool) map[string]any {
 	textOrExact := func(esField string) map[string]any {
 		if exact {
-			return map[string]any{"term": map[string]any{esField + ".keyword": val}}
+			return map[string]any{"term": map[string]any{esField + ".keyword": map[string]any{"value": val, "case_insensitive": true}}}
 		}
 		return map[string]any{"match_phrase": map[string]any{esField: val}}
+	}
+	keywordOrExact := func(esField string) map[string]any {
+		if exact {
+			return map[string]any{"term": map[string]any{esField: map[string]any{"value": val, "case_insensitive": true}}}
+		}
+		return map[string]any{"wildcard": map[string]any{esField: map[string]any{"value": "*" + escapeESWildcard(val) + "*", "case_insensitive": true}}}
 	}
 	switch field {
 	case "ip", "cidr":
@@ -581,7 +922,7 @@ func predToESPositive(field, val string, exact bool) map[string]any {
 	case "ja4ts":
 		return map[string]any{"term": map[string]any{"tcp.ja4ts": val}}
 	case "tcp_os", "os":
-		return map[string]any{"match_phrase": map[string]any{"tcp.os_guess": val}}
+		return keywordOrExact("tcp.os_guess")
 	case "ttl":
 		if n, err := strconv.Atoi(val); err == nil {
 			return map[string]any{"term": map[string]any{"tcp.ttl": n}}
@@ -622,20 +963,41 @@ func predToESPositive(field, val string, exact bool) map[string]any {
 	case "smb_os":
 		return map[string]any{"term": map[string]any{"smb.os_version": val}}
 	case "ics_vendor":
-		return map[string]any{"match_phrase": map[string]any{"ics.vendor": val}}
+		return textOrExact("ics.vendor")
 	case "ics_model":
-		return map[string]any{"match_phrase": map[string]any{"ics.model": val}}
+		return map[string]any{
+			"bool": map[string]any{
+				"should": []map[string]any{
+					textOrExact("ics.model"),
+					textOrExact("ics.product_name"),
+					textOrExact("ics.module"),
+				},
+				"minimum_should_match": 1,
+			},
+		}
 	case "ja4s":
 		return map[string]any{"term": map[string]any{"tls.ja4s": val}}
 	case "jarm":
 		return map[string]any{"term": map[string]any{"tls.jarm": val}}
 	case "cert":
+		if exact {
+			return map[string]any{
+				"bool": map[string]any{
+					"should": []map[string]any{
+						{"term": map[string]any{"tls.subject.keyword": map[string]any{"value": val, "case_insensitive": true}}},
+						{"term": map[string]any{"tls.issuer.keyword": map[string]any{"value": val, "case_insensitive": true}}},
+						{"term": map[string]any{"tls.sans": map[string]any{"value": val, "case_insensitive": true}}},
+					},
+					"minimum_should_match": 1,
+				},
+			}
+		}
 		return map[string]any{
 			"bool": map[string]any{
 				"should": []map[string]any{
 					{"match_phrase": map[string]any{"tls.subject": val}},
 					{"match_phrase": map[string]any{"tls.issuer": val}},
-					{"term": map[string]any{"tls.sans": val}},
+					{"wildcard": map[string]any{"tls.sans": map[string]any{"value": "*" + escapeESWildcard(val) + "*", "case_insensitive": true}}},
 				},
 				"minimum_should_match": 1,
 			},
@@ -643,7 +1005,7 @@ func predToESPositive(field, val string, exact bool) map[string]any {
 	case "risk":
 		return map[string]any{"term": map[string]any{"risk.level": strings.ToLower(val)}}
 	case "cloud":
-		return map[string]any{"match_phrase": map[string]any{"geo.cloud_provider": val}}
+		return keywordOrExact("geo.cloud_provider")
 	case "country":
 		return map[string]any{"term": map[string]any{"geo.country": strings.ToUpper(val)}}
 	case "asn":
@@ -662,9 +1024,9 @@ func predToESPositive(field, val string, exact bool) map[string]any {
 		}
 		return map[string]any{"bool": map[string]any{"must_not": []map[string]any{{"exists": map[string]any{"field": "sni"}}}}}
 	case "waf":
-		return map[string]any{"match_phrase": map[string]any{"http.waf": val}}
+		return keywordOrExact("http.waf")
 	case "cdn":
-		return map[string]any{"match_phrase": map[string]any{"http.cdn": val}}
+		return keywordOrExact("http.cdn")
 	case "cve":
 		return map[string]any{"term": map[string]any{"vulns.cve": strings.ToUpper(val)}}
 	case "kev":
@@ -673,7 +1035,7 @@ func predToESPositive(field, val string, exact bool) map[string]any {
 		}
 		return map[string]any{"bool": map[string]any{"must_not": []map[string]any{{"term": map[string]any{"vulns.kev": true}}}}}
 	case "cpe":
-		return map[string]any{"match_phrase": map[string]any{"cpes": val}}
+		return keywordOrExact("cpes")
 	case "body_hash":
 		return map[string]any{"term": map[string]any{"http.body_mmh3": val}}
 	case "header_hash":
@@ -683,15 +1045,30 @@ func predToESPositive(field, val string, exact bool) map[string]any {
 	case "serial":
 		return map[string]any{"term": map[string]any{"tls.serial_number": strings.ToLower(val)}}
 	case "host":
-		return map[string]any{
-			"bool": map[string]any{
-				"should": []map[string]any{
-					{"term": map[string]any{"ip": val}},
-					{"term": map[string]any{"sni": val}},
+		// OpenSearch rejects non-IP/non-CIDR literals on type:"ip" with HTTP 400.
+		if _, err := netip.ParseAddr(val); err == nil {
+			return map[string]any{
+				"bool": map[string]any{
+					"should": []map[string]any{
+						{"term": map[string]any{"ip": val}},
+						{"term": map[string]any{"sni": val}},
+					},
+					"minimum_should_match": 1,
 				},
-				"minimum_should_match": 1,
-			},
+			}
 		}
+		if _, err := netip.ParsePrefix(val); err == nil {
+			return map[string]any{
+				"bool": map[string]any{
+					"should": []map[string]any{
+						{"term": map[string]any{"ip": val}},
+						{"term": map[string]any{"sni": val}},
+					},
+					"minimum_should_match": 1,
+				},
+			}
+		}
+		return map[string]any{"term": map[string]any{"sni": map[string]any{"value": val, "case_insensitive": true}}}
 	case "after":
 		if t, ok := parseQueryTime(val); ok {
 			val = t.Format(time.RFC3339)
@@ -726,14 +1103,27 @@ func predToESPositive(field, val string, exact bool) map[string]any {
 		}
 	case "sni":
 		return map[string]any{"term": map[string]any{"sni": val}}
-	case "banner", "header":
+	case "banner":
 		return textOrExact("banner")
+	case "header", "headers":
+		if exact {
+			// http.headers_text.keyword uses cs_lowercase normalizer (ignore_above: 32766) so plain
+			// term queries perform O(1) case-insensitive exact lookups without Lucene's 1000-char
+			// AutomatonQuery limit imposed by case_insensitive: true.
+			return map[string]any{"term": map[string]any{"http.headers_text.keyword": strings.ToLower(val)}}
+		}
+		return map[string]any{"match_phrase": map[string]any{"http.headers_text": val}}
+	case "meta_generator":
+		return textOrExact("http.meta_generator")
 	case "title":
 		return textOrExact("http.title")
 	case "server":
 		return textOrExact("http.server")
 	case "body":
-		return textOrExact("http.body_preview")
+		if exact {
+			return map[string]any{"term": map[string]any{"http.body_preview.keyword": strings.ToLower(val)}}
+		}
+		return map[string]any{"match_phrase": map[string]any{"http.body_preview": val}}
 	case "product", "app":
 		return textOrExact("fingerprints.product")
 	case "version":
@@ -748,11 +1138,18 @@ func predToESPositive(field, val string, exact bool) map[string]any {
 				"minimum_should_match": 1,
 			},
 		}
-	default:
+	case "", "any":
 		return map[string]any{
 			"simple_query_string": map[string]any{
 				"query":  val,
 				"fields": []string{"protocol", "banner", "http.title", "http.server", "fingerprints.product"},
+			},
+		}
+	default:
+		// DS-03: Unknown explicit field names must never silently fall back to banner/free-text.
+		return map[string]any{
+			"bool": map[string]any{
+				"must_not": []map[string]any{{"match_all": map[string]any{}}},
 			},
 		}
 	}
@@ -822,7 +1219,7 @@ func evalPositive(a *schema.AssetRecord, field, val string, exact bool) bool {
 		return a.HTTP != nil && matchText(a.HTTP.Title)
 	case "server":
 		return a.HTTP != nil && matchText(a.HTTP.Server)
-	case "header":
+	case "header", "headers":
 		if a.HTTP == nil {
 			return false
 		}
@@ -832,6 +1229,8 @@ func evalPositive(a *schema.AssetRecord, field, val string, exact bool) bool {
 			}
 		}
 		return false
+	case "meta_generator":
+		return a.HTTP != nil && matchText(a.HTTP.MetaGenerator)
 	case "body":
 		return a.HTTP != nil && matchText(a.HTTP.BodyPreview)
 	case "icon_hash":
@@ -908,11 +1307,11 @@ func evalPositive(a *schema.AssetRecord, field, val string, exact bool) bool {
 		if a.TLS == nil {
 			return false
 		}
-		if strings.Contains(strings.ToLower(a.TLS.Subject), lv) || strings.Contains(strings.ToLower(a.TLS.Issuer), lv) {
+		if matchText(a.TLS.Subject) || matchText(a.TLS.Issuer) {
 			return true
 		}
 		for _, san := range a.TLS.SANs {
-			if strings.Contains(strings.ToLower(san), lv) {
+			if matchText(san) {
 				return true
 			}
 		}
@@ -960,7 +1359,7 @@ func evalPositive(a *schema.AssetRecord, field, val string, exact bool) bool {
 		return false
 	case "product", "app":
 		for _, fp := range a.Fingerprints {
-			if strings.Contains(strings.ToLower(fp.Product), lv) {
+			if matchText(fp.Product) {
 				return true
 			}
 		}
@@ -1003,8 +1402,8 @@ func evalPositive(a *schema.AssetRecord, field, val string, exact bool) bool {
 			}
 		}
 		return false
-	default:
-		// Free-text search
+	case "", "any":
+		// Free-text search (only for unfielded queries or explicit "any")
 		if strings.Contains(strings.ToLower(a.IP), lv) ||
 			strings.Contains(strings.ToLower(a.Protocol), lv) ||
 			strings.Contains(strings.ToLower(a.Banner), lv) {
@@ -1019,6 +1418,58 @@ func evalPositive(a *schema.AssetRecord, field, val string, exact bool) bool {
 			}
 		}
 		return false
+	default:
+		// DS-03: Named unknown fields are strictly isolated and never fall back to banner/free-text.
+		return false
+	}
+}
+
+var knownQueryFields = map[string]bool{
+	"": true, "any": true,
+	"ip": true, "host": true, "cve": true, "cpe": true,
+	"body_hash": true, "header_hash": true, "cert_sha256": true, "serial": true,
+	"cidr": true, "port": true, "transport": true, "protocol": true, "proto": true,
+	"sni": true, "banner": true, "title": true, "server": true,
+	"header": true, "headers": true, "meta_generator": true, "body": true,
+	"icon_hash": true, "icon_phash": true, "dom_hash": true, "dom_simhash": true,
+	"similar_dom": true, "similar_icon": true, "ja4ts": true, "tcp_os": true, "os": true,
+	"ttl": true, "is_tarpit": true, "ssh_host_key": true, "vantage": true, "vantage_id": true,
+	"entity_id": true, "icp": true, "status": true, "status_code": true,
+	"risk_score": true, "cvss": true, "cert_expiring_days": true, "hassh": true,
+	"smb_domain": true, "smb_os": true, "ics_vendor": true, "ics_model": true,
+	"waf": true, "cdn": true, "ja4s": true, "jarm": true, "cert": true,
+	"risk": true, "cloud": true, "country": true, "asn": true, "private": true,
+	"city": true, "region": true, "org": true, "is_ipv6": true, "is_domain": true,
+	"is_honeypot": true, "is_junk": true, "trusted_ca": true, "fid": true,
+	"after": true, "before": true, "product": true, "app": true, "version": true,
+	"tag": true, "kev": true, "cert_lint": true,
+}
+
+// IsKnownField reports whether field is a recognized query/DSL expression field name (DS-03).
+func IsKnownField(field string) bool {
+	return knownQueryFields[strings.ToLower(strings.TrimSpace(field))]
+}
+
+// ValidateFields checks that every explicit named predicate field in expr is known (DS-03).
+func ValidateFields(expr Expr) error {
+	if expr == nil {
+		return nil
+	}
+	switch e := expr.(type) {
+	case *predExpr:
+		if e.field != "" && !IsKnownField(e.field) {
+			return fmt.Errorf("unknown expression field %q", e.field)
+		}
+		return nil
+	case *binaryExpr:
+		if err := ValidateFields(e.left); err != nil {
+			return err
+		}
+		return ValidateFields(e.right)
+	case *notExpr:
+		return ValidateFields(e.inner)
+	default:
+		return nil
 	}
 }
 
@@ -1129,13 +1580,17 @@ func extractStringFieldValues(a *schema.AssetRecord, field string) []string {
 		if a.HTTP != nil {
 			return []string{a.HTTP.BodyPreview}
 		}
-	case "header":
+	case "header", "headers":
 		if a.HTTP != nil {
 			out := make([]string, 0, len(a.HTTP.Headers))
 			for k, v := range a.HTTP.Headers {
 				out = append(out, k+": "+v)
 			}
 			return out
+		}
+	case "meta_generator":
+		if a.HTTP != nil {
+			return []string{a.HTTP.MetaGenerator}
 		}
 	case "icp":
 		if a.HTTP != nil {
@@ -1171,6 +1626,109 @@ func extractStringFieldValues(a *schema.AssetRecord, field string) []string {
 	case "ics_model":
 		if a.ICS != nil {
 			return []string{a.ICS.Model, a.ICS.ProductName, a.ICS.Module}
+		}
+	case "host":
+		return []string{a.IP, a.SNI}
+	case "transport":
+		return []string{a.Transport}
+	case "version":
+		out := make([]string, 0, len(a.Fingerprints))
+		for _, f := range a.Fingerprints {
+			out = append(out, f.Version)
+		}
+		return out
+	case "country":
+		if a.Geo != nil {
+			return []string{a.Geo.Country}
+		}
+	case "region":
+		if a.Geo != nil {
+			return []string{a.Geo.Region}
+		}
+	case "city":
+		if a.Geo != nil {
+			return []string{a.Geo.City}
+		}
+	case "asn":
+		if a.Geo != nil {
+			return []string{a.Geo.ASN}
+		}
+	case "org":
+		if a.Geo != nil {
+			return []string{a.Geo.Org}
+		}
+	case "cloud":
+		if a.Geo != nil {
+			return []string{a.Geo.CloudProvider}
+		}
+	case "waf":
+		if a.HTTP != nil {
+			return []string{a.HTTP.WAF}
+		}
+	case "cdn":
+		if a.HTTP != nil {
+			return []string{a.HTTP.CDN}
+		}
+	case "cve":
+		out := make([]string, 0, len(a.Vulns))
+		for _, v := range a.Vulns {
+			out = append(out, v.CVE)
+		}
+		return out
+	case "cpe":
+		return a.CPEs
+	case "tag":
+		return a.Tags
+	case "risk":
+		if a.Risk != nil {
+			return []string{a.Risk.Level}
+		}
+	case "jarm":
+		if a.TLS != nil {
+			return []string{a.TLS.JARM}
+		}
+	case "ja4s":
+		if a.TLS != nil {
+			return []string{a.TLS.JA4S}
+		}
+	case "cert_sha256":
+		if a.TLS != nil {
+			return []string{a.TLS.CertSHA256}
+		}
+	case "serial":
+		if a.TLS != nil {
+			return []string{a.TLS.SerialNumber}
+		}
+	case "cert_lint":
+		if a.TLS != nil {
+			out := make([]string, 0, len(a.TLS.LintWarnings)+len(a.TLS.LintErrors))
+			out = append(out, a.TLS.LintWarnings...)
+			out = append(out, a.TLS.LintErrors...)
+			return out
+		}
+	case "tcp_os", "os":
+		if a.TCP != nil {
+			return []string{a.TCP.OSGuess}
+		}
+	case "ja4ts":
+		if a.TCP != nil {
+			return []string{a.TCP.JA4TS}
+		}
+	case "ssh_host_key":
+		if a.SSH != nil {
+			return []string{a.SSH.HostKeySHA256}
+		}
+	case "vantage", "vantage_id":
+		return []string{a.VantageID}
+	case "entity_id":
+		return []string{a.EntityID}
+	case "dom_simhash":
+		if a.HTTP != nil {
+			return []string{a.HTTP.DOMSimHash}
+		}
+	case "icon_phash":
+		if a.HTTP != nil {
+			return []string{a.HTTP.FaviconPHash}
 		}
 	}
 	return nil

@@ -100,3 +100,26 @@ func TestQUICInitialEncryptDecryptAndAssembler(t *testing.T) {
 		t.Fatalf("out-of-order reassembly failed: ready=%v mt=0x%02x", ready, mt)
 	}
 }
+
+func TestExtractQUICCryptoFramesMalformedACKNoInfiniteLoop(t *testing.T) {
+	// Crafted ACK frame: type=0x02, largest_ack=0, delay=0,
+	// rangeCnt=0x3fffffffffffffff (8-byte varint), first_range=0, followed by truncated 8-byte varint 0xc0.
+	// Previously caused an infinite loop when readQUICVarint returned 0 bytes consumed.
+	malformed := []byte{
+		0x02,       // ACK
+		0x00,       // largest_ack
+		0x00,       // ack_delay
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, // rangeCnt = 2^62 - 1
+		0x00,       // first_ack_range
+		0xc0,       // truncated 8-byte varint -> readQUICVarint returns 0
+	}
+	asm := newCryptoAssembler()
+	extractQUICCryptoFrames(malformed, asm)
+	if _, _, ready := asm.NextHandshakeMessage(); ready {
+		t.Fatal("expected no handshake message from malformed ACK")
+	}
+
+	// Also verify ACK_ECN (0x03) with truncated ECN count terminates immediately.
+	malformedECN := []byte{0x03, 0x00, 0x00, 0x00, 0x00, 0xc0}
+	extractQUICCryptoFrames(malformedECN, asm)
+}

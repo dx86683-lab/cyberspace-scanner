@@ -53,3 +53,29 @@ func TestCPE23ParseFormatAndNISTIR7696Match(t *testing.T) {
 		t.Fatal("expected mismatched vendor NOT to match")
 	}
 }
+
+func TestApplyVersionEscapingAndPatchSuffixComparison(t *testing.T) {
+	// Untrusted banner version containing CPE attribute delimiter ':' must be escaped, not inject extra WFN slots.
+	got := ApplyVersion(`cpe:2.3:a:acme:widget:${version}:*:*:*:*:*:*:*`, `1.2:evil`)
+	w, err := Parse(got)
+	if err != nil {
+		t.Fatalf("Parse escaped CPE %q failed: %v", got, err)
+	}
+	if w.Vendor != "acme" || w.Product != "widget" || w.Version != "1.2:evil" || w.Update != "*" || w.String() != got {
+		t.Fatalf("ApplyVersion failed to escape delimiter: got %q parsed=%#v", got, w)
+	}
+
+	// OpenSSL-style single-letter patch suffixes and OpenSSH p-suffixes must order correctly.
+	if cmp := CompareVersion("1.1.1k", "1.1.1w"); cmp >= 0 {
+		t.Fatalf("expected 1.1.1k < 1.1.1w, got %d", cmp)
+	}
+	if cmp := CompareVersion("1.1.1w", "1.1.1k"); cmp <= 0 {
+		t.Fatalf("expected 1.1.1w > 1.1.1k, got %d", cmp)
+	}
+	if cmp := CompareVersion("9.6p1", "9.6p2"); cmp >= 0 {
+		t.Fatalf("expected 9.6p1 < 9.6p2, got %d", cmp)
+	}
+	if cmp := CompareVersion("1.1.1k", "1.1.1k"); cmp != 0 {
+		t.Fatalf("expected 1.1.1k == 1.1.1k, got %d", cmp)
+	}
+}

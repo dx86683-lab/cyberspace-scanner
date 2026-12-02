@@ -55,6 +55,7 @@ func ParseStdinHitLine(line string, defaultPorts []uint16, defaultTransport stri
 		if err != nil {
 			return nil, false
 		}
+		addr = addr.Unmap()
 		port := j.Port
 		if port == 0 {
 			port = j.SPort
@@ -106,6 +107,7 @@ func ParseStdinHitLine(line string, defaultPorts []uint16, defaultTransport stri
 		if err != nil {
 			return nil, false // skips CSV header lines like "saddr,sport"
 		}
+		addr = addr.Unmap()
 		p, err := strconv.Atoi(strings.TrimSpace(parts[1]))
 		if err != nil || p < 1 || p > 65535 {
 			return nil, false
@@ -126,6 +128,7 @@ func ParseStdinHitLine(line string, defaultPorts []uint16, defaultTransport stri
 
 	// 3. Bare IP (IPv4 or IPv6) -> expand across defaultPorts (e.g., zmap -p 443 | scanner --engine=stdin --ports=443)
 	if addr, err := netip.ParseAddr(s); err == nil {
+		addr = addr.Unmap()
 		if len(defaultPorts) == 0 {
 			return nil, false
 		}
@@ -147,6 +150,7 @@ func ParseStdinHitLine(line string, defaultPorts []uint16, defaultTransport stri
 		addr, aerr := netip.ParseAddr(host)
 		p, perr := strconv.Atoi(portStr)
 		if aerr == nil && perr == nil && p >= 1 && p <= 65535 {
+			addr = addr.Unmap()
 			return []*schema.DiscoveryHit{{
 				IP:           addr.String(),
 				Port:         uint16(p),
@@ -172,6 +176,11 @@ func StreamStdinDiscovery(ctx context.Context, r io.Reader, bus transport.Bus, t
 		tr = "udp"
 		if len(task.UDPPorts) > 0 {
 			defaultPorts = task.UDPPorts
+		}
+		// CT-03 / PR-02 / DI-07: Mirror scanner.go pure-UDP port scope — if neither UDPPorts nor
+		// Ports specifies any authorized UDP port, emit 0 hits instead of accepting arbitrary ports.
+		if len(defaultPorts) == 0 {
+			return 0, nil
 		}
 	}
 
@@ -210,11 +219,65 @@ func StreamStdinDiscovery(ctx context.Context, r io.Reader, bus transport.Bus, t
 				continue
 			}
 			for _, hit := range hits {
+				// PR-02 / DI-07 / CT-03: Enforce the task's transport and UDP port scope on externally imported hits.
+				// Pure UDP tasks mirror scanner.go's port resolution: use UDPPorts if set, else fall back to Ports.
+				if task.UDP {
+					if hit.Transport != "udp" {
+						continue
+					}
+					allowedUDPPorts := task.UDPPorts
+					if len(allowedUDPPorts) == 0 {
+						allowedUDPPorts = task.Ports
+					}
+					if len(allowedUDPPorts) > 0 {
+						allowedUDP := false
+						for _, up := range allowedUDPPorts {
+							if up == hit.Port {
+								allowedUDP = true
+								break
+							}
+						}
+						if !allowedUDP {
+							continue
+						}
+					}
+					hit.AllowUDP = true
+				} else if hit.Transport == "udp" {
+					allowedUDP := false
+					for _, up := range task.UDPPorts {
+						if up == hit.Port {
+							allowedUDP = true
+							break
+						}
+					}
+					if !allowedUDP {
+						continue
+					}
+					hit.AllowUDP = true
+				} else {
+					// If the task explicitly configured UDPPorts with no TCP Ports, reject TCP stdin hits.
+					if len(task.Ports) == 0 && len(task.UDPPorts) > 0 {
+						continue
+					}
+					for _, up := range task.UDPPorts {
+						if up == hit.Port {
+							hit.AllowUDP = true
+							break
+						}
+					}
+				}
 				if exclude != nil && exclude.ContainsString(hit.IP) {
 					metrics.Default.DiscoveryExcluded.Add(1)
 					continue
 				}
 				hit.TaskID = task.TaskID
+				hit.Tenant = task.Tenant
+				if len(task.Exclude) > 0 {
+					hit.Exclude = task.Exclude
+				}
+				if task.MaxOpenPortsPerIP > 0 {
+					hit.MaxOpenPortsPerIP = task.MaxOpenPortsPerIP
+				}
 				if len(hit.SNIs) == 0 && task.SNIMap != nil {
 					hit.SNIs = task.SNIMap[hit.IP]
 				}

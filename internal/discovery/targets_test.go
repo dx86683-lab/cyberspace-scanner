@@ -1,9 +1,12 @@
 package discovery
 
 import (
+	"encoding/binary"
 	"testing"
+	"time"
 
 	"github.com/cyberspace-scanner/cyberspace-scanner/pkg/netengine"
+	"github.com/cyberspace-scanner/cyberspace-scanner/pkg/schema"
 )
 
 func TestExpandIPv4RangeOOMGuard(t *testing.T) {
@@ -50,5 +53,76 @@ func TestParsePortsPresetsAndValidation(t *testing.T) {
 	}
 	if _, err := ParsePorts("80-70"); err == nil {
 		t.Fatalf("expected error for inverted port range")
+	}
+}
+
+func TestUDPCookieAndSSDPClassificationGuards(t *testing.T) {
+	now := time.Now().UTC()
+	tgt := ProbeTarget{IP: "203.0.113.10", Port: 123}
+	const cookie uint64 = 0x1122334455667788
+
+	ntp := &NTPProbe{}
+	ntpResp := make([]byte, 48)
+	ntpResp[0] = 0x1c
+	ntpResp[1] = 2
+	binary.BigEndian.PutUint64(ntpResp[24:32], 0xdeadbeef)
+	if _, ok := ntp.Classify(tgt, ntpResp, cookie, now); ok {
+		t.Fatal("expected NTP probe to reject mismatched cookie")
+	}
+	binary.BigEndian.PutUint64(ntpResp[24:32], cookie)
+	if hit, ok := ntp.Classify(tgt, ntpResp, cookie, now); !ok || hit.ProtocolHint != "ntp" {
+		t.Fatalf("expected NTP probe to accept matching cookie, got ok=%v hit=%+v", ok, hit)
+	}
+
+	coap := &CoAPProbe{}
+	coapResp := []byte{0x60, 0x45, 0x00, 0x01, 0xff, 'o', 'k'}
+	if _, ok := coap.Classify(ProbeTarget{IP: "203.0.113.10", Port: 5683}, coapResp, cookie, now); ok {
+		t.Fatal("expected CoAP probe to reject mismatched cookie")
+	}
+	binary.BigEndian.PutUint16(coapResp[2:4], uint16(cookie&0xffff))
+	if _, ok := coap.Classify(ProbeTarget{IP: "203.0.113.10", Port: 5683}, coapResp, cookie, now); !ok {
+		t.Fatal("expected CoAP probe to accept matching cookie")
+	}
+
+	rad := &RADIUSProbe{}
+	radResp := make([]byte, 20)
+	radResp[0] = 3
+	radResp[1] = 0x00
+	if _, ok := rad.Classify(ProbeTarget{IP: "203.0.113.10", Port: 1812}, radResp, cookie, now); ok {
+		t.Fatal("expected RADIUS probe to reject mismatched identifier")
+	}
+	radResp[1] = byte(cookie & 0xff)
+	if _, ok := rad.Classify(ProbeTarget{IP: "203.0.113.10", Port: 1812}, radResp, cookie, now); !ok {
+		t.Fatal("expected RADIUS probe to accept matching identifier")
+	}
+
+	ssdp := &SSDPProbe{}
+	if _, ok := ssdp.Classify(ProbeTarget{IP: "203.0.113.10", Port: 1900}, []byte("random garbage bytes 123456"), 0, now); ok {
+		t.Fatal("expected SSDP probe to reject non-SSDP garbage datagram")
+	}
+	if _, ok := ssdp.Classify(ProbeTarget{IP: "203.0.113.10", Port: 1900}, []byte("HTTP/1.1 200 OK\r\nST: upnp:rootdevice\r\nUSN: uuid:123\r\n\r\n"), 0, now); !ok {
+		t.Fatal("expected SSDP probe to accept valid SSDP reply")
+	}
+}
+
+func TestWorkerEffectiveExcludeMergesScanTaskExcludes(t *testing.T) {
+	base, err := netengine.NewExcludeList([]string{"10.0.0.0/8"})
+	if err != nil {
+		t.Fatalf("NewExcludeList: %v", err)
+	}
+	w := NewWorker(nil, Config{Exclude: base})
+	eff, err := w.effectiveExclude(&schema.ScanTask{
+		TaskID:  "dist-1",
+		Targets: []string{"198.51.100.0/24"},
+		Exclude: []string{"198.51.100.42/32", "169.254.169.254/32"},
+	})
+	if err != nil {
+		t.Fatalf("effectiveExclude: %v", err)
+	}
+	if !eff.ContainsString("10.1.2.3") || !eff.ContainsString("198.51.100.42") || !eff.ContainsString("169.254.169.254") {
+		t.Fatal("expected merged ExcludeList to cover both worker and distributed ScanTask excludes")
+	}
+	if eff.ContainsString("198.51.100.43") {
+		t.Fatal("did not expect non-excluded IP 198.51.100.43 to be blocked")
 	}
 }

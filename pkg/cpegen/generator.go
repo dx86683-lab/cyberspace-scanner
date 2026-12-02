@@ -25,6 +25,7 @@ import (
 	"github.com/cyberspace-scanner/cyberspace-scanner/pkg/dsl"
 	"github.com/cyberspace-scanner/cyberspace-scanner/pkg/schema"
 	"github.com/cyberspace-scanner/cyberspace-scanner/pkg/vuln"
+	"gopkg.in/yaml.v3"
 )
 
 // LookupResult aggregates everything known about a CPE 2.3 across local rules, CVE/KEV feeds,
@@ -403,60 +404,11 @@ func mineEvidenceFromRecord(wfn cpe.WFN, rec *schema.AssetRecord) ([]dsl.Matcher
 
 // FormatRuleYAML renders a dsl.Rule cleanly into templates/fingerprints/-compatible CFS YAML.
 func FormatRuleYAML(r dsl.Rule) string {
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "- id: %s\n", r.ID)
-	fmt.Fprintf(&sb, "  product: %q\n", r.Product)
-	if r.Vendor != "" {
-		fmt.Fprintf(&sb, "  vendor: %q\n", r.Vendor)
+	b, err := yaml.Marshal([]dsl.Rule{r})
+	if err != nil {
+		return ""
 	}
-	fmt.Fprintf(&sb, "  category: %s\n", r.Category)
-	fmt.Fprintf(&sb, "  protocol: %s\n", r.Protocol)
-	if r.CPE != "" {
-		fmt.Fprintf(&sb, "  cpe: %q\n", r.CPE)
-	}
-	if r.Confidence > 0 {
-		fmt.Fprintf(&sb, "  confidence: %d\n", r.Confidence)
-	}
-	if r.Condition != "" {
-		fmt.Fprintf(&sb, "  condition: %s\n", r.Condition)
-	}
-	if len(r.Matchers) > 0 {
-		sb.WriteString("  matchers:\n")
-		for _, m := range r.Matchers {
-			fmt.Fprintf(&sb, "    - field: %s\n", m.Field)
-			if len(m.Contains) > 0 {
-				sb.WriteString("      contains: [" + joinQuoted(m.Contains) + "]\n")
-			}
-			if len(m.Equals) > 0 {
-				sb.WriteString("      equals: [" + joinQuoted(m.Equals) + "]\n")
-			}
-			if m.Regex != "" {
-				fmt.Fprintf(&sb, "      regex: %q\n", m.Regex)
-			}
-		}
-	} else {
-		if r.Field != "" {
-			fmt.Fprintf(&sb, "  field: %s\n", r.Field)
-		}
-		if len(r.Contains) > 0 {
-			sb.WriteString("  contains: [" + joinQuoted(r.Contains) + "]\n")
-		}
-	}
-	if r.VersionRegex != "" {
-		fmt.Fprintf(&sb, "  version_regex: '%s'\n", strings.ReplaceAll(r.VersionRegex, "'", "''"))
-	}
-	if len(r.Tags) > 0 {
-		sb.WriteString("  tags: [" + joinQuoted(r.Tags) + "]\n")
-	}
-	return sb.String()
-}
-
-func joinQuoted(items []string) string {
-	out := make([]string, len(items))
-	for i, s := range items {
-		out[i] = fmt.Sprintf("%q", s)
-	}
-	return strings.Join(out, ", ")
+	return string(b)
 }
 
 func assetMatchesCPE(a *schema.AssetRecord, pat cpe.WFN) bool {

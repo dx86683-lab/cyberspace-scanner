@@ -173,3 +173,66 @@ func TestMongoDBProbeOPMsg(t *testing.T) {
 		t.Fatalf("unexpected MongoDB record: protocol=%q banner=%q", rec.Protocol, rec.Banner)
 	}
 }
+
+func TestHTTPProbeRedactsSensitiveHeadersPreservingCookieNames(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Set-Cookie", "JSESSIONID=top-secret-session-value-999; Path=/; HttpOnly")
+		w.Header().Set("Authorization", "Bearer leaked-token-123")
+		w.Header().Set("WWW-Authenticate", `Basic realm="AcmeRouter"`)
+		_, _ = w.Write([]byte("<html><title>Portal</title></html>"))
+	}))
+	defer ts.Close()
+
+	host, portStr, _ := net.SplitHostPort(strings.TrimPrefix(ts.URL, "http://"))
+	var port uint16
+	_, _ = fmt.Sscanf(portStr, "%d", &port)
+
+	probe := &HTTPProbe{useTLS: false}
+	rec, err := probe.Grab(context.Background(), Target{IP: host, Port: port, Timeout: 2 * time.Second})
+	if err != nil {
+		t.Fatalf("HTTPProbe.Grab: %v", err)
+	}
+	sc := rec.HTTP.Headers["set-cookie"]
+	if strings.Contains(sc, "top-secret-session-value-999") || strings.Contains(rec.Banner, "top-secret-session-value-999") {
+		t.Fatalf("Set-Cookie secret value leaked! headers=%q banner=%q", sc, rec.Banner)
+	}
+	if !strings.Contains(sc, "JSESSIONID=[REDACTED]") {
+		t.Fatalf("expected cookie name preserved with redacted value, got %q", sc)
+	}
+	if len(rec.HTTP.Cookies) != 1 || rec.HTTP.Cookies[0] != "JSESSIONID" {
+		t.Fatalf("expected Cookies=[JSESSIONID], got %v", rec.HTTP.Cookies)
+	}
+	if rec.HTTP.Headers["authorization"] != "[REDACTED]" {
+		t.Fatalf("expected Authorization redacted, got %q", rec.HTTP.Headers["authorization"])
+	}
+	if rec.HTTP.Headers["www-authenticate"] != `Basic realm="AcmeRouter"` {
+		t.Fatalf("expected WWW-Authenticate realm preserved for fingerprinting, got %q", rec.HTTP.Headers["www-authenticate"])
+	}
+}
+
+func TestAuditFTPProbeRejectsSMTPGreetingAndClosedConn(t *testing.T) {
+	// LZ-02: FTP probe MUST reject a mail server greeting ("220 mail ESMTP" or silent close after "220 ").
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			_, _ = c.Write([]byte("220 mail.example.test ESMTP Postfix\r\n"))
+			_ = c.Close()
+		}
+	}()
+	addr := ln.Addr().(*net.TCPAddr)
+	ftpProbe, ok := NewDefaultRegistry().Get("ftp")
+	if !ok {
+		t.Fatal("missing ftp probe")
+	}
+	if rec, err := ftpProbe.Grab(context.Background(), Target{IP: "127.0.0.1", Port: uint16(addr.Port), Timeout: time.Second}); err == nil && rec != nil {
+		t.Fatalf("FTP probe misclassified SMTP greeting + close as %+v", rec)
+	}
+}

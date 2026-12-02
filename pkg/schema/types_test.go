@@ -76,3 +76,16 @@ func TestAssetRecordKeyAndStateHashDeterminism(t *testing.T) {
 		t.Fatal("expected TLS cert rotation to change ComputeStateHash")
 	}
 }
+
+func TestAssetRecordKeyCanonicalization(t *testing.T) {
+	a := &AssetRecord{IP: "2001:0db8:0000:0000::0001", Port: 443, Transport: "", SNI: "Example.COM."}
+	b := &AssetRecord{IP: "2001:db8::1", Port: 443, Transport: "TCP", SNI: "example.com"}
+	if a.Key() != b.Key() {
+		t.Fatalf("expected canonical IPv6/transport/SNI keys to match: %q != %q", a.Key(), b.Key())
+	}
+	v4Mapped := &AssetRecord{IP: "::ffff:203.0.113.5", Port: 80, Transport: "tcp"}
+	v4Plain := &AssetRecord{IP: "203.0.113.5", Port: 80}
+	if v4Mapped.Key() != v4Plain.Key() {
+		t.Fatalf("expected ::ffff: mapped IPv4 key to match plain IPv4: %q != %q", v4Mapped.Key(), v4Plain.Key())
+	}
+}

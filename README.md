@@ -2,16 +2,16 @@
 
 Clean-room, **Apache-2.0**, pure-Go (`CGO_ENABLED=0`, zero external dependencies) cyberspace asset mapping and protocol probing engine designed for both **intranet asset discovery** and **Internet-wide intelligence scanning**.
 
-See [docs/SOURCE_CODE_GUIDE.md](docs/SOURCE_CODE_GUIDE.md) for the complete source code & architecture guide (ZH), [docs/DESIGN.md](docs/DESIGN.md) for the V2 architecture RFC, and [CHANGELOG.md](CHANGELOG.md) for release highlights.
+See [docs/SOURCE_CODE_GUIDE.md](docs/SOURCE_CODE_GUIDE.md) for the complete source code & architecture guide (ZH), [docs/HIGH_PERFORMANCE_GUIDE.md](docs/HIGH_PERFORMANCE_GUIDE.md) for the fingerprint engine & probe high-performance internals guide (ZH), [docs/DESIGN.md](docs/DESIGN.md) for the V2 architecture RFC, and [CHANGELOG.md](CHANGELOG.md) for release highlights.
 
 ---
 
 ## Key Features
 
-- **Zero CGo / Zero AGPL**: Compiles to a single ~14 MB static binary (`CGO_ENABLED=0`), strictly 3 pure-Go direct dependencies (`zcrypto`, `zlint/v3`, `x/text`).
+- **Zero CGo / Zero AGPL**: Compiles to a single ~18 MB static binary (`CGO_ENABLED=0`), strictly 5 pure-Go direct dependencies (`zcrypto`, `zlint/v3`, `x/text`, `twmb/franz-go`, `twmb/franz-go/pkg/kadm`).
 - **Dual Deployment Modes**:
-  - **Single-Binary (`--role=all`)**: Zero Kafka/Redis dependencies; bounded in-memory RingBuffer + JSONL lite store + durable `--state-file` control-plane persistence.
-  - **Distributed (`--role=discovery|prober|enricher|control`)**: Horizontally scalable workers over NATS wire protocol with `--control-url` heartbeats + OpenSearch/ES 8 multi-shard bulk storage & monthly history templates.
+  - **Single-Binary (`--role=all`)**: Zero broker dependencies; bounded in-memory RingBuffer + JSONL lite store + durable `--state-file` control-plane persistence.
+  - **Distributed (`--role=discovery|prober|enricher|control`)**: Horizontally scalable workers over explicit-ACK **NATS JetStream** or pure-Go **Apache Kafka / Redpanda** (`--transport=nats|kafka`) with `--control-url` heartbeats + OpenSearch/ES 8 multi-shard bulk storage & monthly history templates.
 - **Zero-Alloc Stateless Discovery & Academic SOTA (`pkg/netengine`, `internal/discovery`)**: Pure-Go Linux `AF_PACKET` SYN-Cookie engine with zero-extra-packet passive **`p0f/JA4TS`** OS & tarpit fingerprinting, async decoupled stateless UDP, BlackRock Feistel sharding, dual-stack 128-bit `PrefixTrie` opt-out exclusions, **SIGCOMM '22 GPS-Lite** predictive 65K port scanning (`--gps-history`), and **6Tree/6Hit UCB1 + Gasser IMC '18** aliased `/64` IPv6 target generation (`--ipv6-seeds`).
 - **LZR + Dual-Layer Protocol Probing**: Stage A LZR non-standard port pre-classifier & fake-port circuit breaker + Stage B Go `StatefulProbe` plugins (including pure-Go **RFC 9001 TLS-in-QUIC**, Kerberos, IKEv2, WireGuard, OpenVPN, S7/Modbus/BACnet, SMB2/NTLM, MySQL/MSSQL/LDAP STARTTLS) + declarative YAML probes + tiered hybrid Flat+CSR DFA DSL engine (`25,000+ assets/s` across 46K+ rules in 83 MB heap).
 - **Modern Web, Crypto & Entity Intelligence**: MurmurHash3 `icon_hash`, perceptual `icon_phash`, `dom_hash` / `dom_simhash` + **Manku multi-band LSH** (`GET /api/v1/similar`), zero-redial `JA4S` + 10-probe `JARM`, `zcrypto` + 250+ `zlint/v3` WebPKI compliance auditing, **IDF-weighted Multi-Modal Entity Attribution Graph** (`GET /api/v1/graph/pivot`), **Multi-Vantage Observation Diff** (`GET /api/v1/vantages/diff`), and full lifecycle **Asset Drift** (`asset_discovered` / `asset_changed` / `asset_disappeared`).

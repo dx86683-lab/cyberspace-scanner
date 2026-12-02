@@ -52,8 +52,6 @@ func NewDefaultRegistry() *Registry {
 	r.Register(&SSHProbe{})
 	r.Register(&RedisProbe{})
 	r.Register(&MySQLProbe{})
-	r.Register(&BannerProbe{name: "smtp"})
-	r.Register(&BannerProbe{name: "ftp"})
 	r.Register(&BannerProbe{name: "generic"})
 	RegisterExtraProbes(r)
 	RegisterExtendedProbes(r)
@@ -111,6 +109,33 @@ func formatHTTPHost(host string, scheme string, port uint16) string {
 		return host
 	}
 	return net.JoinHostPort(host, fmt.Sprintf("%d", port))
+}
+
+// redactSensitiveHeaderValue scrubs session cookie values and credential tokens before
+// persistence while preserving cookie names/attributes so cookie-name fingerprints keep matching.
+func redactSensitiveHeaderValue(lowerKey, val string) string {
+	switch lowerKey {
+	case "set-cookie":
+		parts := strings.Split(val, ";")
+		if len(parts) > 0 {
+			if eq := strings.IndexByte(parts[0], '='); eq > 0 {
+				parts[0] = parts[0][:eq+1] + "[REDACTED]"
+			}
+		}
+		return strings.Join(parts, ";")
+	case "cookie":
+		pairs := strings.Split(val, ";")
+		for i, p := range pairs {
+			if eq := strings.IndexByte(p, '='); eq > 0 {
+				pairs[i] = p[:eq+1] + "[REDACTED]"
+			}
+		}
+		return strings.Join(pairs, ";")
+	case "authorization", "proxy-authorization", "x-api-key", "x-auth-token":
+		return "[REDACTED]"
+	default:
+		return val
+	}
 }
 
 func (p *HTTPProbe) Grab(ctx context.Context, target Target) (*schema.AssetRecord, error) {
@@ -197,7 +222,8 @@ func (p *HTTPProbe) Grab(ctx context.Context, target Target) (*schema.AssetRecor
 		// fall back to zmap/zcrypto so we still capture full TLSInfo + JARM + JA4S + WebPKI ZLint.
 		// Never waste a full timeout retrying TCP dial refusal/timeouts.
 		if p.useTLS && tlsx.IsTLSHandshakeError(err) {
-			if legacyTLS, lerr := tlsx.GrabLegacyTLS(ctx, addr, sni, target.SNI, timeout); lerr == nil && legacyTLS != nil {
+			legacyTLS, lerr := tlsx.GrabLegacyTLS(ctx, addr, sni, target.SNI, timeout)
+			if lerr == nil && legacyTLS != nil {
 				legacyTLS.JARM = tlsx.ComputeJARM(ctx, addr, sni, 900*time.Millisecond)
 				if ja4s := tlsx.ComputeRawJA4S(ctx, addr, sni, 900*time.Millisecond); ja4s != "" {
 					legacyTLS.JA4S = ja4s
@@ -207,12 +233,19 @@ func (p *HTTPProbe) Grab(ctx context.Context, target Target) (*schema.AssetRecor
 					IP:        target.IP,
 					Port:      target.Port,
 					Transport: "tcp",
-					Protocol:  "https",
+					Protocol:  "tls", // PR-08: handshake-only ZCrypto fallback without verified HTTP response reports tls, not https
 					SNI:       target.SNI,
-					Banner:    fmt.Sprintf("HTTPS LegacyTLS %s %s", legacyTLS.Version, legacyTLS.CipherSuite),
+					Banner:    fmt.Sprintf("LegacyTLS %s %s", legacyTLS.Version, legacyTLS.CipherSuite),
 					TLS:       legacyTLS,
-					ProbedAt:  time.Now().UTC(),
+					Metadata: map[string]string{
+						"tls_fallback":      "zcrypto",
+						"tls_primary_error": err.Error(),
+					},
+					ProbedAt: time.Now().UTC(),
 				}, nil
+			}
+			if lerr != nil {
+				return nil, fmt.Errorf("%w (zcrypto fallback failed: %v)", err, lerr)
 			}
 		}
 		return nil, err
@@ -275,8 +308,13 @@ func (p *HTTPProbe) Grab(ctx context.Context, target Target) (*schema.AssetRecor
 	rawHeaderBuf.WriteString(resp.Status)
 	rawHeaderBuf.WriteString("\r\n")
 	for k, vals := range resp.Header {
-		joined := strings.Join(vals, ", ")
-		headers[strings.ToLower(k)] = joined
+		lk := strings.ToLower(k)
+		redactedVals := make([]string, len(vals))
+		for i, v := range vals {
+			redactedVals[i] = redactSensitiveHeaderValue(lk, v)
+		}
+		joined := strings.Join(redactedVals, ", ")
+		headers[lk] = joined
 		rawHeaderBuf.WriteString(k)
 		rawHeaderBuf.WriteString(": ")
 		rawHeaderBuf.WriteString(joined)
@@ -465,6 +503,8 @@ func (p *MySQLProbe) Grab(ctx context.Context, target Target) (*schema.AssetReco
 				_ = conn.Close()
 			}
 		}()
+		stopCancel := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+		defer stopCancel()
 		_ = conn.SetReadDeadline(time.Now().Add(timeout))
 		buf := make([]byte, 2048)
 		n, rerr := conn.Read(buf)
@@ -572,6 +612,9 @@ func (p *BannerProbe) Grab(ctx context.Context, target Target) (*schema.AssetRec
 		}
 	}
 	banner := crawler.TruncateUTF8(strings.TrimSpace(string(raw)), 512)
+	if !validateBannerProtocol(p.name, banner) {
+		return nil, fmt.Errorf("%s: banner does not match protocol signature: %q", p.name, banner)
+	}
 	return &schema.AssetRecord{
 		TaskID:    target.TaskID,
 		IP:        target.IP,
@@ -581,6 +624,31 @@ func (p *BannerProbe) Grab(ctx context.Context, target Target) (*schema.AssetRec
 		Banner:    banner,
 		ProbedAt:  time.Now().UTC(),
 	}, nil
+}
+
+// validateBannerProtocol enforces protocol-specific greeting signatures on BannerProbe protocols (LZ-02/LZ-06).
+func validateBannerProtocol(proto, banner string) bool {
+	if banner == "" {
+		return false
+	}
+	switch proto {
+	case "vnc":
+		if len(banner) < 11 || !strings.HasPrefix(banner, "RFB ") || banner[7] != '.' {
+			return false
+		}
+		for _, idx := range []int{4, 5, 6, 8, 9, 10} {
+			if banner[idx] < '0' || banner[idx] > '9' {
+				return false
+			}
+		}
+		return true
+	case "nats":
+		return strings.HasPrefix(banner, "INFO {")
+	case "rsync":
+		return strings.HasPrefix(banner, "@RSYNCD:")
+	default:
+		return true
+	}
 }
 
 func readBanner(ctx context.Context, target Target, payload []byte) ([]byte, error) {
@@ -595,6 +663,10 @@ func readBanner(ctx context.Context, target Target, payload []byte) ([]byte, err
 		return nil, err
 	}
 	defer func() { _ = conn.Close() }()
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+	defer stopCancel()
 
 	if len(payload) > 0 {
 		_ = conn.SetWriteDeadline(time.Now().Add(timeout))

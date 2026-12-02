@@ -96,3 +96,61 @@ func TestEthicalInfoServerEscapesInput(t *testing.T) {
 		t.Fatalf("expected contact URL in disclosure page, got:\n%s", body)
 	}
 }
+
+func TestBuildTaskDeterministicCheckpointTaskID(t *testing.T) {
+	opts := taskBuildOpts{
+		Engine:         "connect",
+		Targets:        "198.51.100.0/30",
+		Ports:          "80,443",
+		Profile:        "intranet",
+		Rate:           100,
+		Timeout:        time.Second,
+		CheckpointPath: "/tmp/scan.ckpt",
+	}
+	t1, err := buildTask(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("buildTask 1: %v", err)
+	}
+	t2, err := buildTask(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("buildTask 2: %v", err)
+	}
+	if t1.TaskID != t2.TaskID || !strings.HasPrefix(t1.TaskID, "ckpt-") {
+		t.Fatalf("expected deterministic ckpt- TaskID across restarts, got %q vs %q", t1.TaskID, t2.TaskID)
+	}
+
+	opts.TaskID = "custom-job-42"
+	t3, err := buildTask(context.Background(), opts)
+	if err != nil || t3.TaskID != "custom-job-42" {
+		t.Fatalf("expected explicit TaskID override, got %q err=%v", t3.TaskID, err)
+	}
+}
+
+func TestLoadTemplatesExcludeSilverFlag(t *testing.T) {
+	tmp := t.TempDir()
+	fpDir := filepath.Join(tmp, "fingerprints")
+	if err := os.MkdirAll(fpDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gold := `{"id":"fp-gold-1","product":"GoldProd","category":"web-app","protocol":"http","matchers":[{"field":"headers","contains":["x-gold-prod:"]}]}` + "\n"
+	silver := `{"id":"fp-silver-1","product":"SilverProd","category":"web-app","protocol":"http","matchers":[{"field":"title","contains":["silverprod console"]}]}` + "\n"
+	silverstripe := "- id: fp-silverstripe\n  product: SilverStripe\n  category: cms\n  protocol: http\n  matchers:\n    - field: body\n      contains: [\"SilverStripe\"]\n"
+	if err := os.WriteFile(filepath.Join(fpDir, "cpe_auto_gold.jsonl"), []byte(gold), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fpDir, "cpe_auto_silver.jsonl"), []byte(silver), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fpDir, "silverstripe.yaml"), []byte(silverstripe), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	engAll, _, err := loadTemplates(tmp, "", "", false)
+	if err != nil || engAll.RuleCount() != 3 {
+		t.Fatalf("loadTemplates(excludeSilver=false): count=%d err=%v", engAll.RuleCount(), err)
+	}
+	engGoldOnly, _, err := loadTemplates(tmp, "", "", true)
+	if err != nil || engGoldOnly.RuleCount() != 2 {
+		t.Fatalf("loadTemplates(excludeSilver=true): count=%d err=%v (must skip cpe_auto_silver.jsonl but keep silverstripe.yaml)", engGoldOnly.RuleCount(), err)
+	}
+}

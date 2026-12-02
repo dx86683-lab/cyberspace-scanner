@@ -19,13 +19,22 @@ const (
 // MMDBReader is a clean-room, zero-dependency pure-Go MaxMind DB (v2) binary reader
 // supporting both GeoLite2-City.mmdb and GeoLite2-ASN.mmdb for IPv4 & IPv6.
 type MMDBReader struct {
-	data       []byte
-	nodeCount  uint32
-	recordSize uint16
-	ipVersion  uint16
-	treeSize   uint64
-	dataStart  uint64
-	ipv4Start  uint32
+	data         []byte
+	databaseType string
+	nodeCount    uint32
+	recordSize   uint16
+	ipVersion    uint16
+	treeSize     uint64
+	dataStart    uint64
+	ipv4Start    uint32
+}
+
+// DatabaseType returns the MMDB metadata database_type string (e.g. "GeoLite2-City", "GeoLite2-ASN").
+func (r *MMDBReader) DatabaseType() string {
+	if r == nil {
+		return ""
+	}
+	return r.databaseType
 }
 
 // OpenMMDB loads a MaxMind .mmdb file into memory and parses its binary metadata header.
@@ -66,13 +75,15 @@ func OpenMMDB(path string) (*MMDBReader, error) {
 		return nil, fmt.Errorf("mmdb: truncated file (dataStart=%d len=%d)", dataStart, len(raw))
 	}
 
+	dbType, _ := meta["database_type"].(string)
 	r := &MMDBReader{
-		data:       raw,
-		nodeCount:  nodeCount,
-		recordSize: recordSize,
-		ipVersion:  ipVersion,
-		treeSize:   treeSize,
-		dataStart:  dataStart,
+		data:         raw,
+		databaseType: dbType,
+		nodeCount:    nodeCount,
+		recordSize:   recordSize,
+		ipVersion:    ipVersion,
+		treeSize:     treeSize,
+		dataStart:    dataStart,
 	}
 	if ipVersion == 6 {
 		// Precompute IPv4-in-IPv6 start node (96 zero bits).
@@ -324,6 +335,17 @@ func toUint64(v any) uint64 {
 		return u
 	}
 	return 0
+}
+
+func toFloat64(v any) (float64, bool) {
+	switch f := v.(type) {
+	case float64:
+		return f, true
+	case float32:
+		return float64(f), true
+	default:
+		return 0, false
+	}
 }
 
 func nestedString(m map[string]any, keys ...string) string {

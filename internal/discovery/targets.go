@@ -21,6 +21,15 @@ const MaxExpandedIPv6CIDR = 1 << 16
 // up to full 0.0.0.0/0 Internet scans with interval exclusion subtraction) alongside expanded IPv6 targets.
 func CompileDualStackTargets(specs []string, exclude *netengine.ExcludeList) (v4 *netengine.IPv4TargetSet, v6 []string, excludedCount uint64, err error) {
 	var v4Specs []string
+	seenV6 := make(map[string]struct{})
+	addV6 := func(addr netip.Addr) {
+		s := addr.String()
+		if _, dup := seenV6[s]; dup {
+			return
+		}
+		seenV6[s] = struct{}{}
+		v6 = append(v6, s)
+	}
 	for _, raw := range specs {
 		s := strings.TrimSpace(raw)
 		if s == "" {
@@ -32,7 +41,12 @@ func CompileDualStackTargets(specs []string, exclude *netengine.ExcludeList) (v4
 				if perr != nil || !pfx.Addr().Is6() {
 					return nil, nil, 0, fmt.Errorf("invalid IPv6 CIDR %q", s)
 				}
-				pfx = pfx.Masked()
+				// DI-08: Normalize IPv4-mapped IPv6 CIDRs (e.g. ::ffff:127.0.0.1/128) back to IPv4.
+				pfx = netengine.NormalizePrefix(pfx)
+				if pfx.Addr().Is4() {
+					v4Specs = append(v4Specs, pfx.String())
+					continue
+				}
 				hostBits := 128 - pfx.Bits()
 				if hostBits > 16 {
 					return nil, nil, 0, fmt.Errorf("IPv6 CIDR %q too large for expansion (max /112)", s)
@@ -49,11 +63,15 @@ func CompileDualStackTargets(specs []string, exclude *netengine.ExcludeList) (v4
 					binary.BigEndian.PutUint64(b[:8], hi)
 					binary.BigEndian.PutUint64(b[8:], lo+i)
 					addr := netip.AddrFrom16(b)
+					if addr.Is4In6() {
+						v4Specs = append(v4Specs, addr.Unmap().String())
+						continue
+					}
 					if exclude.Contains(addr) {
 						excludedCount++
 						continue
 					}
-					v6 = append(v6, addr.String())
+					addV6(addr)
 				}
 				continue
 			}
@@ -70,7 +88,7 @@ func CompileDualStackTargets(specs []string, exclude *netengine.ExcludeList) (v4
 				excludedCount++
 				continue
 			}
-			v6 = append(v6, addr.String())
+			addV6(addr)
 			continue
 		}
 		v4Specs = append(v4Specs, s)
@@ -98,7 +116,12 @@ func ExpandDualStackTargets(specs []string, exclude *netengine.ExcludeList) (v4 
 				if perr != nil || !pfx.Addr().Is6() {
 					return nil, nil, 0, fmt.Errorf("invalid IPv6 CIDR %q", s)
 				}
-				pfx = pfx.Masked()
+				// DI-08: Normalize IPv4-mapped IPv6 CIDRs (e.g. ::ffff:127.0.0.1/128) back to IPv4.
+				pfx = netengine.NormalizePrefix(pfx)
+				if pfx.Addr().Is4() {
+					v4Specs = append(v4Specs, pfx.String())
+					continue
+				}
 				hostBits := 128 - pfx.Bits()
 				if hostBits > 16 {
 					return nil, nil, 0, fmt.Errorf("IPv6 CIDR %q too large for expansion (max /112)", s)
@@ -115,6 +138,10 @@ func ExpandDualStackTargets(specs []string, exclude *netengine.ExcludeList) (v4 
 					binary.BigEndian.PutUint64(b[:8], hi)
 					binary.BigEndian.PutUint64(b[8:], lo+i)
 					addr := netip.AddrFrom16(b)
+					if addr.Is4In6() {
+						v4Specs = append(v4Specs, addr.Unmap().String())
+						continue
+					}
 					if exclude.Contains(addr) {
 						excludedCount++
 						continue

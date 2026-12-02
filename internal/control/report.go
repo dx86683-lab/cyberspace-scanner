@@ -133,16 +133,17 @@ func (s *SearchServer) handleReport(w http.ResponseWriter, r *http.Request) {
 		writeJSONStatus(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
+	tenant := tenantFromRequest(r)
 	var matched []schema.AssetRecord
 	if s.os != nil {
-		_, res, serr := s.os.Search(r.Context(), expr, 1, 5000)
+		_, res, serr := s.os.SearchForTenant(r.Context(), expr, tenant, 1, 5000)
 		if serr != nil {
 			writeJSONStatus(w, http.StatusBadGateway, map[string]any{"error": serr.Error()})
 			return
 		}
 		matched = res
 	} else {
-		assets := s.snapshotAssets()
+		assets := s.snapshotAssetsForTenant(tenant)
 		for i := range assets {
 			if expr.Eval(&assets[i]) {
 				matched = append(matched, assets[i])

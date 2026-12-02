@@ -1,10 +1,18 @@
 services:
   nats:
     image: nats:2.10-alpine
-    command: ["-js", "-m", "8222", "-p", "4222"]
+    command: ["-c", "/etc/nats/nats-server.conf"]
+    environment:
+      - NATS_CONTROL_TOKEN=${NATS_CONTROL_TOKEN:?NATS_CONTROL_TOKEN must be set in production}
+      - NATS_DISCOVERY_TOKEN=${NATS_DISCOVERY_TOKEN:?NATS_DISCOVERY_TOKEN must be set in production}
+      - NATS_PROBER_TOKEN=${NATS_PROBER_TOKEN:?NATS_PROBER_TOKEN must be set in production}
+      - NATS_ENRICHER_TOKEN=${NATS_ENRICHER_TOKEN:?NATS_ENRICHER_TOKEN must be set in production}
     ports:
       - "127.0.0.1:14222:4222"
       - "127.0.0.1:18222:8222"
+    volumes:
+      - nats_data:/data
+      - ./nats-server.conf:/etc/nats/nats-server.conf:ro
     restart: unless-stopped
 
   opensearch:
@@ -32,10 +40,14 @@ services:
       - --storage=opensearch
       - --opensearch-url=http://opensearch:9200
       - --templates=/app/templates
+      - --state-file=/app/data/state.json
       - --audit-log=/app/data/audit.jsonl
+      - --nats-addr=nats:4222
+      - --nats-jetstream-required
     environment:
       - SCANNER_API_KEY=${SCANNER_API_KEY:?SCANNER_API_KEY must be set in production}
       - SCANNER_RBAC_KEYS=${SCANNER_RBAC_KEYS:-}
+      - NATS_TOKEN=control:${NATS_CONTROL_TOKEN:?NATS_CONTROL_TOKEN must be set in production}
     ports:
       - "127.0.0.1:8088:8088"
     depends_on:
@@ -44,6 +56,8 @@ services:
       nats:
         condition: service_started
     read_only: true
+    tmpfs:
+      - /tmp
     volumes:
       - scanner_data:/app/data
     security_opt:
@@ -57,9 +71,12 @@ services:
       - --role=discovery
       - --transport=nats
       - --nats-addr=nats:4222
+      - --nats-jetstream-required
       - --engine=raw
       - --exclude-bogons
       - --metrics-listen=0.0.0.0:19100
+    environment:
+      - NATS_TOKEN=discovery:${NATS_DISCOVERY_TOKEN:?NATS_DISCOVERY_TOKEN must be set in production}
     cap_drop:
       - ALL
     cap_add:
@@ -75,8 +92,11 @@ services:
       - --role=prober
       - --transport=nats
       - --nats-addr=nats:4222
+      - --nats-jetstream-required
       - --templates=/app/templates
       - --metrics-listen=0.0.0.0:19100
+    environment:
+      - NATS_TOKEN=prober:${NATS_PROBER_TOKEN:?NATS_PROBER_TOKEN must be set in production}
     depends_on:
       - nats
     security_opt:
@@ -92,11 +112,14 @@ services:
       - --role=enricher
       - --transport=nats
       - --nats-addr=nats:4222
+      - --nats-jetstream-required
       - --storage=opensearch
       - --opensearch-url=http://opensearch:9200
       - --opensearch-history=true
       - --templates=/app/templates
       - --metrics-listen=0.0.0.0:19100
+    environment:
+      - NATS_TOKEN=enricher:${NATS_ENRICHER_TOKEN:?NATS_ENRICHER_TOKEN must be set in production}
     depends_on:
       - nats
       - opensearch
@@ -105,5 +128,6 @@ services:
     restart: unless-stopped
 
 volumes:
+  nats_data:
   opensearch_data:
   scanner_data:

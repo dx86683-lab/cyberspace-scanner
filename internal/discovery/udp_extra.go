@@ -1,9 +1,12 @@
 package discovery
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/xml"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/cyberspace-scanner/cyberspace-scanner/pkg/schema"
@@ -142,8 +145,11 @@ func (p *CoAPProbe) Prepare(_ ProbeTarget, cookie uint64, dst []byte) (int, erro
 	return len(pkt), nil
 }
 
-func (p *CoAPProbe) Classify(target ProbeTarget, resp []byte, _ uint64, rxTime time.Time) (*schema.DiscoveryHit, bool) {
+func (p *CoAPProbe) Classify(target ProbeTarget, resp []byte, cookie uint64, rxTime time.Time) (*schema.DiscoveryHit, bool) {
 	if len(resp) < 4 || (resp[0]>>6) != 1 {
+		return nil, false
+	}
+	if cookie != 0 && binary.BigEndian.Uint16(resp[2:4]) != uint16(cookie&0xffff) {
 		return nil, false
 	}
 	return &schema.DiscoveryHit{
@@ -174,6 +180,15 @@ func (p *SSDPProbe) Prepare(_ ProbeTarget, _ uint64, dst []byte) (int, error) {
 
 func (p *SSDPProbe) Classify(target ProbeTarget, resp []byte, _ uint64, rxTime time.Time) (*schema.DiscoveryHit, bool) {
 	if len(resp) < 12 {
+		return nil, false
+	}
+	upper := strings.ToUpper(string(resp[:min(len(resp), 256)]))
+	// Reject echoed M-SEARCH requests.
+	if strings.HasPrefix(upper, "M-SEARCH ") {
+		return nil, false
+	}
+	if !strings.HasPrefix(upper, "HTTP/1.") && !strings.HasPrefix(upper, "NOTIFY ") &&
+		!strings.Contains(upper, "ST:") && !strings.Contains(upper, "USN:") && !strings.Contains(upper, "LOCATION:") {
 		return nil, false
 	}
 	return &schema.DiscoveryHit{
@@ -243,6 +258,10 @@ func (p *IPMIProbe) Classify(target ProbeTarget, resp []byte, _ uint64, rxTime t
 	if len(resp) < 12 || resp[0] != 0x06 {
 		return nil, false
 	}
+	// Reject echoed ASF Presence Ping request (RMCP class 0x06, message type 0x80).
+	if resp[3] == 0x06 && resp[8] == 0x80 {
+		return nil, false
+	}
 	return &schema.DiscoveryHit{
 		IP:            target.IP,
 		Port:          target.Port,
@@ -271,6 +290,47 @@ func (p *ONVIFProbe) Prepare(_ ProbeTarget, _ uint64, dst []byte) (int, error) {
 
 func (p *ONVIFProbe) Classify(target ProbeTarget, resp []byte, _ uint64, rxTime time.Time) (*schema.DiscoveryHit, bool) {
 	if len(resp) < 20 {
+		return nil, false
+	}
+	// DI-02: Parse genuine XML element structure with stdlib encoding/xml so comments, HTML pages,
+	// and prose text never spoof ONVIF/WS-Discovery, while default-namespace SOAP envelopes
+	// (<Envelope xmlns="..."><Header/><Body>...) and MTU-truncated UDP packets classify accurately.
+	dec := xml.NewDecoder(bytes.NewReader(resp))
+	var (
+		seenRoot          bool
+		hasEnvelope       bool
+		hasWSDResponseTag bool
+		elementCount      int
+	)
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			// Tolerate trailing truncation in MTU-limited UDP responses after valid start elements.
+			break
+		}
+		se, ok := tok.(xml.StartElement)
+		if !ok {
+			continue
+		}
+		elementCount++
+		if elementCount > 512 {
+			break
+		}
+		local := strings.ToLower(se.Name.Local)
+		if !seenRoot {
+			seenRoot = true
+			if local != "envelope" {
+				return nil, false
+			}
+			hasEnvelope = true
+		}
+		// DI-02: Require a genuine WS-Discovery response element (ProbeMatches/ProbeMatch/ResolveMatches)
+		// so echoed or passive Probe request envelopes (<d:Probe/>) are never classified as device responses.
+		if local == "probematches" || local == "probematch" || local == "resolvematches" || local == "resolvematch" {
+			hasWSDResponseTag = true
+		}
+	}
+	if !hasEnvelope || !hasWSDResponseTag {
 		return nil, false
 	}
 	return &schema.DiscoveryHit{
@@ -330,6 +390,10 @@ func (p *KNXProbe) Prepare(_ ProbeTarget, _ uint64, dst []byte) (int, error) {
 
 func (p *KNXProbe) Classify(target ProbeTarget, resp []byte, _ uint64, rxTime time.Time) (*schema.DiscoveryHit, bool) {
 	if len(resp) < 6 || resp[0] != 0x06 || resp[1] != 0x10 {
+		return nil, false
+	}
+	// Reject echoed KNXnet/IP Description Request (0x0203).
+	if resp[2] == 0x02 && resp[3] == 0x03 {
 		return nil, false
 	}
 	return &schema.DiscoveryHit{
@@ -438,8 +502,11 @@ func (p *RADIUSProbe) Prepare(_ ProbeTarget, cookie uint64, dst []byte) (int, er
 	return 20, nil
 }
 
-func (p *RADIUSProbe) Classify(target ProbeTarget, resp []byte, _ uint64, rxTime time.Time) (*schema.DiscoveryHit, bool) {
+func (p *RADIUSProbe) Classify(target ProbeTarget, resp []byte, cookie uint64, rxTime time.Time) (*schema.DiscoveryHit, bool) {
 	if len(resp) < 20 || (resp[0] != 2 && resp[0] != 3 && resp[0] != 11) {
+		return nil, false
+	}
+	if cookie != 0 && resp[1] != byte(cookie&0xff) {
 		return nil, false
 	}
 	return &schema.DiscoveryHit{
@@ -470,6 +537,10 @@ func (p *XDMCPProbe) Prepare(_ ProbeTarget, _ uint64, dst []byte) (int, error) {
 
 func (p *XDMCPProbe) Classify(target ProbeTarget, resp []byte, _ uint64, rxTime time.Time) (*schema.DiscoveryHit, bool) {
 	if len(resp) < 6 || resp[0] != 0x00 || resp[1] != 0x01 {
+		return nil, false
+	}
+	// Reject echoed XDMCP Query request (0x0002).
+	if resp[2] == 0x00 && resp[3] == 0x02 {
 		return nil, false
 	}
 	return &schema.DiscoveryHit{

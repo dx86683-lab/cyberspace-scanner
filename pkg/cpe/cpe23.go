@@ -5,7 +5,6 @@ package cpe
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 )
 
@@ -270,15 +269,39 @@ func ApplyVersion(cpeTemplate, version string) string {
 	v := strings.TrimSpace(strings.TrimLeft(version, "vV"))
 	if strings.Contains(cpeTemplate, "${version}") {
 		if v == "" {
-			v = "*"
+			return strings.ReplaceAll(cpeTemplate, "${version}", "*")
 		}
-		return strings.ReplaceAll(cpeTemplate, "${version}", v)
+		return strings.ReplaceAll(cpeTemplate, "${version}", escapeAttr(strings.ToLower(v)))
 	}
 	w, err := Parse(cpeTemplate)
 	if err != nil {
 		return cpeTemplate
 	}
 	if v != "" && (w.Version == "" || w.Version == "*") {
+		w.Version = v
+	}
+	return w.String()
+}
+
+// SetVersion unconditionally sets or replaces the version attribute of a CPE 2.3 URI so
+// merged fingerprint evidence never emits a concrete CPE contradicting the winning Version (DS-05).
+func SetVersion(cpeURI, version string) string {
+	cpeURI = strings.TrimSpace(cpeURI)
+	if cpeURI == "" {
+		return ""
+	}
+	v := strings.TrimSpace(strings.TrimLeft(version, "vV"))
+	if strings.Contains(cpeURI, "${version}") {
+		if v == "" {
+			return strings.ReplaceAll(cpeURI, "${version}", "*")
+		}
+		return strings.ReplaceAll(cpeURI, "${version}", escapeAttr(strings.ToLower(v)))
+	}
+	w, err := Parse(cpeURI)
+	if err != nil {
+		return cpeURI
+	}
+	if v != "" {
 		w.Version = v
 	}
 	return w.String()
@@ -302,29 +325,36 @@ func (pattern WFN) Match(target WFN) bool {
 	return true
 }
 
-// MatchWithRange evaluates whether target matches pattern AND satisfies NVD 2.0 version range bounds.
+// MatchWithRange evaluates whether target matches pattern AND satisfies NVD 2.0 version range bounds
+// and explicit ExcludeVers exclusions (DS-14).
 func MatchWithRange(pattern, target WFN, rng VersionRange) bool {
-	// If range bounds are provided and pattern.Version is "*", match non-version attributes first
-	// then evaluate version strictly against the range boundaries.
+	// If range bounds or exclusions are provided and pattern.Version is "*", match non-version attributes
+	// first then evaluate version strictly against exclusions and range boundaries.
 	hasRange := rng.StartIncluding != "" || rng.StartExcluding != "" || rng.EndIncluding != "" || rng.EndExcluding != ""
+	hasExcl := len(rng.ExcludeVers) > 0
 	p := pattern
-	if hasRange && (p.Version == "" || p.Version == "*") {
+	if (hasRange || hasExcl) && (p.Version == "" || p.Version == "*") {
 		p.Version = "*"
 	}
 	if !p.Match(target) {
 		return false
 	}
-	if !hasRange {
+	if !hasRange && !hasExcl {
 		return true
 	}
 	tv := NormalizeVersion(target.Version)
+	if hasExcl && tv != "" && tv != "*" && tv != "-" {
+		for _, ex := range rng.ExcludeVers {
+			if CompareVersion(tv, NormalizeVersion(ex)) == 0 {
+				return false
+			}
+		}
+	}
+	if !hasRange {
+		return true
+	}
 	if tv == "" || tv == "*" || tv == "-" {
 		return false
-	}
-	for _, ex := range rng.ExcludeVers {
-		if CompareVersion(tv, NormalizeVersion(ex)) == 0 {
-			return false
-		}
 	}
 	if rng.StartIncluding != "" && CompareVersion(tv, NormalizeVersion(rng.StartIncluding)) < 0 {
 		return false
@@ -398,8 +428,12 @@ func NormalizeVersion(v string) string {
 	return v
 }
 
-// CompareVersion compares SemVer/numeric versions, ordering pre-release tags ("1.0.0-rc1" < "1.0.0").
+// CompareVersion compares SemVer/numeric versions, ordering pre-release tags ("1.0.0-rc1" < "1.0.0"),
+// ignoring SemVer §10 "+build" metadata, and numerically ordering OpenSSH/patch suffixes ("9.6p2" < "9.6p10").
 func CompareVersion(a, b string) int {
+	// SemVer 2.0.0 §10: Build metadata (+...) MUST be ignored when determining version precedence.
+	a, _, _ = strings.Cut(strings.TrimSpace(a), "+")
+	b, _, _ = strings.Cut(strings.TrimSpace(b), "+")
 	aCore, aPre, aHasPre := strings.Cut(a, "-")
 	bCore, bPre, bHasPre := strings.Cut(b, "-")
 	pa := strings.Split(aCore, ".")
@@ -409,18 +443,24 @@ func CompareVersion(a, b string) int {
 		maxLen = len(pb)
 	}
 	for i := 0; i < maxLen; i++ {
-		var va, vb int
+		var sa, sb string
 		if i < len(pa) {
-			va = leadingInt(pa[i])
+			sa = pa[i]
 		}
 		if i < len(pb) {
-			vb = leadingInt(pb[i])
+			sb = pb[i]
 		}
-		if va < vb {
-			return -1
+		va, ta := splitLeadingDecimal(sa)
+		vb, tb := splitLeadingDecimal(sb)
+		if cmp := compareDecimalStrings(va, vb); cmp != 0 {
+			return cmp
 		}
-		if va > vb {
-			return 1
+		if ta != tb {
+			// Compare OpenSSL/OpenSSH patch suffixes via a strict weak natural order
+			// (e.g., 9.6p1a < 9.6p2 < 9.6p10, 1.1.1k < 1.1.1w) without comparison cycles (DS-14).
+			if cmp := compareNaturalIdentifier(ta, tb); cmp != 0 {
+				return cmp
+			}
 		}
 	}
 	if aHasPre && !bHasPre {
@@ -430,24 +470,147 @@ func CompareVersion(a, b string) int {
 		return 1
 	}
 	if aHasPre && bHasPre {
-		if aPre < bPre {
-			return -1
-		}
-		if aPre > bPre {
-			return 1
-		}
+		return comparePrerelease(aPre, bPre)
 	}
 	return 0
 }
 
-func leadingInt(s string) int {
+// comparePrerelease implements SemVer 2.0.0 §11.4 dot-separated pre-release comparison using
+// a strictly transitive natural alphanumeric order per identifier so numeric tokens and embedded
+// numbers compare numerically without overflow or comparison cycles (e.g. rc1a < rc2 < rc10,
+// rc.2 < rc.10, 1.0.0-1 < 1.0.0-alpha, 1.0.0-BETA < 1.0.0-beta) (DS-14).
+func comparePrerelease(aPre, bPre string) int {
+	aParts := strings.Split(aPre, ".")
+	bParts := strings.Split(bPre, ".")
+	minLen := len(aParts)
+	if len(bParts) < minLen {
+		minLen = len(bParts)
+	}
+	for i := 0; i < minLen; i++ {
+		if aParts[i] == bParts[i] {
+			continue
+		}
+		// SemVer 2.0.0 §11.4.3: Pure numeric identifiers ALWAYS have strictly lower precedence than
+		// non-numeric identifiers (e.g. 1.0.0-9 < 1.0.0-1x), forming a strict 2-tier weak order:
+		// Tier 0 (pure numeric, ordered by compareDecimalStrings) < Tier 1 (non-numeric, ordered by
+		// compareNaturalIdentifier). This preserves transitivity and eliminates comparison cycles (DS-14).
+		aIsNum := isPureDecimal(aParts[i])
+		bIsNum := isPureDecimal(bParts[i])
+		if aIsNum && bIsNum {
+			if cmp := compareDecimalStrings(aParts[i], bParts[i]); cmp != 0 {
+				return cmp
+			}
+			continue
+		}
+		if aIsNum != bIsNum {
+			if aIsNum {
+				return -1
+			}
+			return 1
+		}
+		if cmp := compareNaturalIdentifier(aParts[i], bParts[i]); cmp != 0 {
+			return cmp
+		}
+	}
+	if len(aParts) < len(bParts) {
+		return -1
+	}
+	if len(aParts) > len(bParts) {
+		return 1
+	}
+	return 0
+}
+
+// compareNaturalIdentifier defines a strict weak order over identifiers by decomposing each string
+// into alternating runs of ASCII digits (compared numerically via compareDecimalStrings) and
+// non-digits (compared in case-sensitive ASCII order), with numeric runs sorting before non-numeric
+// runs (consistent with SemVer §11.4.3). Because it is lexicographic order over canonical typed
+// tuples, transitivity holds unconditionally and cycles like rc2 < rc10 < rc1a < rc2 are impossible.
+func compareNaturalIdentifier(a, b string) int {
+	ia, ib := 0, 0
+	for ia < len(a) && ib < len(b) {
+		aDig := a[ia] >= '0' && a[ia] <= '9'
+		bDig := b[ib] >= '0' && b[ib] <= '9'
+		if aDig != bDig {
+			if aDig {
+				return -1
+			}
+			return 1
+		}
+		ja, jb := ia+1, ib+1
+		if aDig {
+			for ja < len(a) && a[ja] >= '0' && a[ja] <= '9' {
+				ja++
+			}
+			for jb < len(b) && b[jb] >= '0' && b[jb] <= '9' {
+				jb++
+			}
+			if cmp := compareDecimalStrings(a[ia:ja], b[ib:jb]); cmp != 0 {
+				return cmp
+			}
+		} else {
+			for ja < len(a) && !(a[ja] >= '0' && a[ja] <= '9') {
+				ja++
+			}
+			for jb < len(b) && !(b[jb] >= '0' && b[jb] <= '9') {
+				jb++
+			}
+			if a[ia:ja] < b[ib:jb] {
+				return -1
+			}
+			if a[ia:ja] > b[ib:jb] {
+				return 1
+			}
+		}
+		ia, ib = ja, jb
+	}
+	if ia < len(a) {
+		return 1
+	}
+	if ib < len(b) {
+		return -1
+	}
+	return 0
+}
+
+func isPureDecimal(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// compareDecimalStrings compares two arbitrary-length decimal digit strings numerically without overflow (DS-14).
+func compareDecimalStrings(a, b string) int {
+	a = strings.TrimLeft(a, "0")
+	b = strings.TrimLeft(b, "0")
+	if len(a) < len(b) {
+		return -1
+	}
+	if len(a) > len(b) {
+		return 1
+	}
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
+func splitLeadingDecimal(s string) (string, string) {
 	i := 0
 	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
 		i++
 	}
 	if i == 0 {
-		return 0
+		return "0", strings.ToLower(s)
 	}
-	n, _ := strconv.Atoi(s[:i])
-	return n
+	return s[:i], strings.ToLower(s[i:])
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
 const (
@@ -11,24 +13,94 @@ const (
 	TopicScanDiscovered = "scan.discovered"
 	TopicScanProbed     = "scan.probed"
 	TopicAssetEvents    = "asset.events"
+	TopicScanCancel     = "scan.cancel"
 )
 
 var (
 	ErrTopicClosed = errors.New("transport: topic closed")
 )
 
-// Message is an envelope flowing across the Transport Bus.
-type Message struct {
-	Topic   string
-	Payload any
+// MessageIDProvider can be implemented by payloads (e.g. schema.AssetEvent) to supply
+// a deterministic deduplication ID (Nats-Msg-Id / Kafka idempotency key) to durable brokers.
+type MessageIDProvider interface {
+	DeduplicationID() string
 }
 
-// Bus abstracts in-memory RingBuffer/Channel (--role=all) and distributed brokers (Kafka/NATS).
+// Delivery represents an individual message delivered by an at-least-once DeliveryBus
+// (such as NATS JetStream or Kafka) with explicit per-message acknowledgement hooks.
+type Delivery struct {
+	Topic      string
+	MessageID  string
+	Payload    any
+	ackFn      func() error
+	nakFn      func(delay time.Duration) error
+	progressFn func() error
+	settled    atomic.Bool
+}
+
+// NewDelivery creates a Delivery envelope with optional Ack/Nak/InProgress callbacks.
+func NewDelivery(topic, msgID string, payload any, ack func() error, nak func(time.Duration) error, progress func() error) *Delivery {
+	return &Delivery{
+		Topic:      topic,
+		MessageID:  msgID,
+		Payload:    payload,
+		ackFn:      ack,
+		nakFn:      nak,
+		progressFn: progress,
+	}
+}
+
+// Ack confirms durable processing of this delivery. Idempotent: subsequent Ack/Nak calls are no-ops.
+func (d *Delivery) Ack() error {
+	if d == nil || !d.settled.CompareAndSwap(false, true) {
+		return nil
+	}
+	if d.ackFn != nil {
+		return d.ackFn()
+	}
+	return nil
+}
+
+// Nak negatively acknowledges this delivery so the broker redelivers it (optionally after delay).
+// Idempotent: subsequent Ack/Nak calls are no-ops.
+func (d *Delivery) Nak(delay ...time.Duration) error {
+	if d == nil || !d.settled.CompareAndSwap(false, true) {
+		return nil
+	}
+	var wait time.Duration
+	if len(delay) > 0 && delay[0] > 0 {
+		wait = delay[0]
+	}
+	if d.nakFn != nil {
+		return d.nakFn(wait)
+	}
+	return nil
+}
+
+// InProgress resets the broker's AckWait timer for long-running work (e.g. full CIDR scans or slow HTTPS+JARM probes).
+func (d *Delivery) InProgress() error {
+	if d == nil || d.settled.Load() {
+		return nil
+	}
+	if d.progressFn != nil {
+		return d.progressFn()
+	}
+	return nil
+}
+
+// Bus abstracts in-memory RingBuffer/Channel (--role=all) and distributed brokers (NATS/JetStream/Kafka).
 type Bus interface {
 	Publish(ctx context.Context, topic string, payload any) error
 	Subscribe(topic string, bufferSize int) (<-chan any, error)
 	CloseTopic(topic string) error
 	Close() error
+}
+
+// DeliveryBus is an optional extension of Bus implemented by durable brokers (NATS JetStream, Kafka)
+// to provide explicit per-message Ack/Nak/InProgress delivery semantics without impacting InMemBus zero-overhead single-node execution.
+type DeliveryBus interface {
+	Bus
+	SubscribeDelivery(ctx context.Context, topic string, bufferSize int) (<-chan *Delivery, error)
 }
 
 type inMemTopic struct {

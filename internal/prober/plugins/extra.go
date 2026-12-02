@@ -53,6 +53,8 @@ func (p *STARTTLSProbe) Grab(ctx context.Context, target Target) (*schema.AssetR
 		return nil, err
 	}
 	defer func() { _ = conn.Close() }()
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stopCancel()
 
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 	buf := make([]byte, 2048)
@@ -64,18 +66,39 @@ func (p *STARTTLSProbe) Grab(ctx context.Context, target Target) (*schema.AssetR
 	if len(banner) > 512 {
 		banner = banner[:512]
 	}
+	if !validateSTARTTLSGreeting(p.name, banner) {
+		return nil, fmt.Errorf("%s: banner does not match protocol greeting: %q", p.name, banner)
+	}
 
 	var tlsInfo *schema.TLSInfo
 	if p.ehlo != "" {
 		_, _ = conn.Write([]byte(p.ehlo))
 		_ = conn.SetReadDeadline(time.Now().Add(800 * time.Millisecond))
-		_, _ = conn.Read(buf)
+		en, eerr := conn.Read(buf)
+		ehloResp := strings.TrimSpace(string(buf[:en]))
+		if p.name == "smtp" {
+			// LZ-02: FTP also greets with "220 ". Require a real SMTP 250 reply to EHLO (or HELO fallback).
+			if eerr != nil || !(strings.HasPrefix(ehloResp, "250 ") || strings.HasPrefix(ehloResp, "250-")) {
+				_, _ = conn.Write([]byte("HELO scanner.local\r\n"))
+				_ = conn.SetReadDeadline(time.Now().Add(800 * time.Millisecond))
+				hn, herr := conn.Read(buf)
+				heloResp := strings.TrimSpace(string(buf[:hn]))
+				if herr != nil || !(strings.HasPrefix(heloResp, "250 ") || strings.HasPrefix(heloResp, "250-")) {
+					return nil, fmt.Errorf("smtp: server rejected EHLO/HELO (got %q / %q)", ehloResp, heloResp)
+				}
+			}
+		}
 	}
+	ftpConfirmed := p.name != "ftp"
 	if p.starttls != "" {
 		_, _ = conn.Write([]byte(p.starttls))
 		_ = conn.SetReadDeadline(time.Now().Add(800 * time.Millisecond))
 		rn, rerr := conn.Read(buf)
-		if rerr == nil && rn > 0 && strings.HasPrefix(strings.ToUpper(strings.TrimSpace(string(buf[:rn]))), strings.ToUpper(p.readyPrefix)) {
+		authResp := strings.TrimSpace(string(buf[:rn]))
+		if rerr == nil && rn > 0 && strings.HasPrefix(strings.ToUpper(authResp), strings.ToUpper(p.readyPrefix)) {
+			if p.name == "ftp" {
+				ftpConfirmed = true
+			}
 			sni := target.SNI
 			if sni == "" {
 				sni = target.IP
@@ -95,7 +118,43 @@ func (p *STARTTLSProbe) Grab(ctx context.Context, target Target) (*schema.AssetR
 					tlsInfo.JA4S = ja4s
 				}
 			}
+		} else if p.name == "ftp" {
+			// LZ-02: SMTP servers also greet with "220 ". If AUTH TLS did not return 234, require
+			// a live FTP command reply (NOOP -> 200 or SYST -> 215, never EOF or SMTP 250) before labeling ftp.
+			if rerr != nil || rn == 0 {
+				return nil, fmt.Errorf("ftp: no response to AUTH TLS (%v)", rerr)
+			}
+			_, _ = conn.Write([]byte("NOOP\r\n"))
+			_ = conn.SetReadDeadline(time.Now().Add(800 * time.Millisecond))
+			nn, nerr := conn.Read(buf)
+			if nerr != nil || nn == 0 {
+				return nil, fmt.Errorf("ftp: no response to NOOP (%v)", nerr)
+			}
+			noopResp := strings.TrimSpace(string(buf[:nn]))
+			if strings.HasPrefix(noopResp, "250 ") || strings.HasPrefix(noopResp, "250-") {
+				return nil, fmt.Errorf("ftp: server replied with SMTP 250 to NOOP (%q)", noopResp)
+			}
+			if strings.HasPrefix(noopResp, "200 ") || strings.HasPrefix(noopResp, "200-") {
+				ftpConfirmed = true
+			} else {
+				_, _ = conn.Write([]byte("SYST\r\n"))
+				_ = conn.SetReadDeadline(time.Now().Add(800 * time.Millisecond))
+				sn, serr := conn.Read(buf)
+				systResp := strings.TrimSpace(string(buf[:sn]))
+				if serr == nil && sn > 0 && (strings.HasPrefix(systResp, "215 ") || strings.HasPrefix(systResp, "215-")) {
+					ftpConfirmed = true
+				} else if serr == nil && sn > 0 &&
+					(strings.HasPrefix(systResp, "530 ") || strings.HasPrefix(systResp, "530-")) &&
+					!strings.Contains(strings.ToUpper(banner), "SMTP") &&
+					(strings.Contains(strings.ToLower(systResp), "login") || strings.Contains(strings.ToLower(systResp), "user")) {
+					// FTP servers requiring authentication before SYST reply "530 Please login with USER and PASS."
+					ftpConfirmed = true
+				}
+			}
 		}
+	}
+	if !ftpConfirmed {
+		return nil, fmt.Errorf("ftp: greeting %q did not pass live FTP command verification", banner)
 	}
 
 	return &schema.AssetRecord{
@@ -109,6 +168,33 @@ func (p *STARTTLSProbe) Grab(ctx context.Context, target Target) (*schema.AssetR
 		TLS:       tlsInfo,
 		ProbedAt:  time.Now().UTC(),
 	}, nil
+}
+
+// validateSTARTTLSGreeting verifies protocol-specific greeting evidence before assigning
+// smtp/ftp/pop3/imap labels so arbitrary text banners are never misclassified (LZ-02).
+func validateSTARTTLSGreeting(proto, banner string) bool {
+	if banner == "" {
+		return false
+	}
+	up := strings.ToUpper(banner)
+	switch proto {
+	case "smtp":
+		// LZ-02: Do not reject valid SMTP greetings whose hostname happens to contain "ftp";
+		// live EHLO/HELO -> 250 protocol negotiation above arbitrates SMTP vs FTP.
+		return strings.HasPrefix(up, "220 ") || strings.HasPrefix(up, "220-") ||
+			strings.HasPrefix(up, "421 ") || strings.HasPrefix(up, "554 ")
+	case "ftp":
+		// LZ-02: Live AUTH TLS / NOOP / SYST verification above arbitrates FTP vs SMTP.
+		return strings.HasPrefix(up, "220 ") || strings.HasPrefix(up, "220-") ||
+			strings.HasPrefix(up, "421 ") || strings.HasPrefix(up, "530 ")
+	case "pop3":
+		return up == "+OK" || strings.HasPrefix(up, "+OK ") || strings.HasPrefix(up, "+OK\r") ||
+			strings.HasPrefix(up, "+OK\n") || strings.HasPrefix(up, "-ERR ")
+	case "imap":
+		return strings.HasPrefix(up, "* OK") || strings.HasPrefix(up, "* PREAUTH") || strings.HasPrefix(up, "* BYE")
+	default:
+		return true
+	}
 }
 
 // PostgresProbe sends a PostgreSQL SSLRequest packet (8 bytes) and upgrades to TLS on 'S'.
@@ -128,6 +214,8 @@ func (p *PostgresProbe) Grab(ctx context.Context, target Target) (*schema.AssetR
 		return nil, err
 	}
 	defer func() { _ = conn.Close() }()
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stopCancel()
 
 	// SSLRequest: length=8 (0x00000008), code=80877103 (0x04d2162f)
 	sslReq := []byte{0x00, 0x00, 0x00, 0x08, 0x04, 0xd2, 0x16, 0x2f}
@@ -300,6 +388,9 @@ func (p *RawTLSProbe) Grab(ctx context.Context, target Target) (*schema.AssetRec
 		}
 		legacyInfo, lerr := tlsx.GrabLegacyTLS(ctx, addr, sni, target.SNI, timeout)
 		if lerr != nil || legacyInfo == nil {
+			if lerr != nil {
+				return nil, fmt.Errorf("tls handshake failed (%w); legacy tls fallback failed: %v", err, lerr)
+			}
 			return nil, err
 		}
 		tlsInfo = legacyInfo

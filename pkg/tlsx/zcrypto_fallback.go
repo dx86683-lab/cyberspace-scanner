@@ -8,6 +8,7 @@ import (
 	"crypto/rsa"
 	"crypto/sha1" //nolint:gosec // SHA-1 thumbprint is a standard X.509 certificate fingerprint
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"net"
 	"strings"
@@ -135,12 +136,35 @@ func ExtractZCryptoTLSInfo(cs ztls.ConnectionState, sni string) *schema.TLSInfo 
 		info.KeyAlgorithm, info.KeyBits = zcryptoPublicKeyInfo(cert)
 		info.NotBefore = cert.NotBefore.UTC()
 		info.NotAfter = cert.NotAfter.UTC()
-		info.SelfSigned = bytes.Equal(cert.RawSubject, cert.RawIssuer) && cert.CheckSignatureFrom(cert) == nil
+		info.SelfSigned = bytes.Equal(cert.RawSubject, cert.RawIssuer) &&
+			cert.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature) == nil
+		// Only run stdlib verifySystemTrustDetailed and deep stdlib x509 lint checks when the LEAF
+		// itself (PeerCertificates[0]) parses cleanly under stdlib x509 — never promote an intermediate CA!
+		var leafStd *x509.Certificate
+		if parsedLeaf, lerr := x509.ParseCertificate(cert.Raw); lerr == nil {
+			leafStd = parsedLeaf
+			stdChain := make([]*x509.Certificate, 0, len(cs.PeerCertificates))
+			stdChain = append(stdChain, leafStd)
+			for _, zc := range cs.PeerCertificates[1:] {
+				if sc, perr := x509.ParseCertificate(zc.Raw); perr == nil {
+					stdChain = append(stdChain, sc)
+				}
+			}
+			verifyHost := sni
+			if verifyHost == "" {
+				verifyHost = cs.ServerName
+			}
+			info.TrustedCA, info.ChainTrusted, info.HostnameMismatch = verifySystemTrustDetailed(stdChain, verifyHost)
+		}
 		now := time.Now().UTC()
 		info.Expired = now.After(cert.NotAfter)
 		info.ExpiringDays = int(cert.NotAfter.Sub(now).Hours() / 24)
 
-		certlint.Audit(info)
+		if leafStd != nil {
+			certlint.AuditCertificate(info, leafStd)
+		} else {
+			certlint.Audit(info)
+		}
 		certlint.AuditZCryptoCertificate(info, cert)
 	}
 	return info

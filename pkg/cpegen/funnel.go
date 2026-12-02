@@ -71,7 +71,7 @@ var nonNetworkProductTokens = []string{
 	"whatsapp", "telegram_desktop", "discord", "spotify", "itunes", "quicktime",
 	"bios", "uefi", "microcode", "graphics_driver", "display_driver", "audio_driver",
 	"gpu_driver", "chipset", "snapdragon", "mediatek", "exynos", "geforce", "radeon",
-	"7-zip", "winrar", "winzip", "notepad\\+\\+", "sublime_text", "visual_studio_code",
+	"7-zip", "winrar", "winzip", "notepad++", "sublime_text", "visual_studio_code",
 	"wireshark", "virtualbox", "vmware_workstation", "vmware_fusion", "parallels",
 	"libreoffice", "openoffice", "gimp", "blender", "audacity", "ffmpeg", "imagemagick",
 	"libpng", "libjpeg", "libtiff", "libxml2", "zlib", "glibc", "musl", "sqlite",
@@ -105,11 +105,11 @@ var networkPositiveTokens = []string{
 	"esxi", "proxmox", "splunk", "graylog", "wazuh", "airflow", "mlflow", "jupyter",
 	"superset", "metabase", "n8n", "dify", "ollama", "vllm", "open_webui", "ghost",
 	"strapi", "directus", "odoo", "roundcube", "zimbra", "exchange", "sharepoint",
-	"coldfusion", "drupal", "typo3", "mediawiki", "redmine", "mantis", "otrs", "glpi",
+	"coldfusion", "typo3", "mediawiki", "redmine", "mantis", "otrs", "glpi",
 	"jumpserver", "ruoyi", "jeecg", "nacos", "xxl-job", "sentinel", "seata", "dubbo",
 	"apisix", "kong", "emqx", "clickhouse", "couchdb", "influxdb", "neo4j", "cassandra",
-	"solr", "druid", "flink", "spark", "hadoop", "zookeeper", "minio", "ceph",
-	"wordpress", "wp_", "plugin", "manager", "controller", "monitor", "dashboard", "api",
+	"solr", "druid", "flink", "spark", "hadoop", "zookeeper", "ceph",
+	"wp_", "plugin", "manager", "controller", "monitor", "dashboard", "api",
 }
 
 // IsNetworkExposable classifies whether a CPE product is likely observable remotely via
@@ -238,8 +238,67 @@ func IsRelevantGitHubRepo(ownerRepo string, wfn cpe.WFN, title string) bool {
 	owner, repo := parts[0], parts[1]
 	repoCompact := strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(repo, "-", ""), "_", ""), ".", "")
 	ownerCompact := strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(owner, "-", ""), "_", ""), ".", "")
+	vendCompact := nonAlphaNumRe.ReplaceAllString(strings.ToLower(wfn.Vendor), "")
+	prodCompact := nonAlphaNumRe.ReplaceAllString(strings.ToLower(wfn.Product), "")
 
+	// CG-05: Require strict repository owner attribution to either the CPE vendor or the dedicated project org.
+	// Multi-token owners (e.g. "acme-community") are rejected unless every non-vendor token is an explicit
+	// official org qualifier (hq, io, inc, org, corp, labs, dev, official, etc.).
+	officialOrgQualifiers := map[string]bool{
+		"hq": true, "io": true, "inc": true, "org": true, "corp": true, "labs": true,
+		"dev": true, "cloud": true, "sec": true, "security": true, "official": true,
+		"project": true, "projects": true, "team": true, "platform": true,
+		"systems": true, "software": true, "tech": true, "technologies": true,
+	}
+	ownerToks := normalizedIdentifierTokens(owner)
+	rawOwnerToks := make([]string, 0, 4)
+	for _, rt := range nonAlphaNumRe.Split(strings.ToLower(owner), -1) {
+		if rt != "" {
+			rawOwnerToks = append(rawOwnerToks, rt)
+		}
+	}
+	vendToks := normalizedIdentifierTokens(wfn.Vendor)
 	prodToks := normalizedIdentifierTokens(wfn.Product)
+	ownerMatchesVendor := false
+	if vendCompact != "" && vendCompact != "*" {
+		if ownerCompact == vendCompact {
+			ownerMatchesVendor = true
+		} else if len(vendToks) > 0 && len(rawOwnerToks) > 0 {
+			hasVendorTok := false
+			allTokensAllowed := true
+			for _, ot := range rawOwnerToks {
+				if vendToks[ot] {
+					hasVendorTok = true
+				} else if !officialOrgQualifiers[ot] {
+					allTokensAllowed = false
+					break
+				}
+			}
+			if hasVendorTok && allTokensAllowed {
+				ownerMatchesVendor = true
+			}
+		}
+	}
+	ownerMatchesProduct := false
+	if prodCompact != "" && prodCompact != "*" {
+		if ownerCompact == prodCompact {
+			ownerMatchesProduct = true
+		}
+		// Only allow product-token owner match when owner has a single identifier matching the product (e.g. backstage/backstage),
+		// never an attacker prefix like evil-workbench/workbench.
+		if len(ownerToks) == 1 {
+			for t := range prodToks {
+				if ownerToks[t] {
+					ownerMatchesProduct = true
+					break
+				}
+			}
+		}
+	}
+	if !ownerMatchesVendor && !ownerMatchesProduct {
+		return false
+	}
+
 	for t := range normalizedIdentifierTokens(title) {
 		prodToks[t] = true
 	}
@@ -253,12 +312,10 @@ func IsRelevantGitHubRepo(ownerRepo string, wfn cpe.WFN, title string) bool {
 		}
 	}
 	// Also match compact product slug directly against compact repo or owner (for single-word repos like "sa-token" or "goharbor/harbor").
-	prodCompact := nonAlphaNumRe.ReplaceAllString(strings.ToLower(wfn.Product), "")
 	if len(prodCompact) >= 4 && (strings.Contains(repoCompact, prodCompact) || (len(repoCompact) >= 4 && strings.Contains(prodCompact, repoCompact))) {
 		return true
 	}
 	// When vendor == product (e.g. grafana:grafana, ruoyi:ruoyi), owner matching product is also strong evidence.
-	vendCompact := nonAlphaNumRe.ReplaceAllString(strings.ToLower(wfn.Vendor), "")
 	if len(prodCompact) >= 4 && vendCompact == prodCompact && strings.Contains(ownerCompact, prodCompact) {
 		return true
 	}

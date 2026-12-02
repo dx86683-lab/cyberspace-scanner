@@ -4,6 +4,9 @@
 /scanner
 /scanner-*
 
+# Local review & audit artifacts
+/audit/
+
 # Runtime data, logs, caches, and private/local packs
 *.jsonl
 *.db

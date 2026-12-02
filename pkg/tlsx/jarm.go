@@ -13,6 +13,7 @@ import (
 	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -68,8 +69,13 @@ func ExtractTLSInfo(cs tls.ConnectionState, sni string) *schema.TLSInfo {
 		info.KeyAlgorithm, info.KeyBits = publicKeyInfo(cert)
 		info.NotBefore = cert.NotBefore.UTC()
 		info.NotAfter = cert.NotAfter.UTC()
-		info.SelfSigned = bytes.Equal(cert.RawSubject, cert.RawIssuer) && cert.CheckSignatureFrom(cert) == nil
-		info.TrustedCA = verifySystemTrust(cs.PeerCertificates, sni)
+		info.SelfSigned = bytes.Equal(cert.RawSubject, cert.RawIssuer) &&
+			cert.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature) == nil
+		verifyHost := sni
+		if verifyHost == "" {
+			verifyHost = cs.ServerName
+		}
+		info.TrustedCA, info.ChainTrusted, info.HostnameMismatch = verifySystemTrustDetailed(cs.PeerCertificates, verifyHost)
 		now := time.Now().UTC()
 		info.Expired = now.After(cert.NotAfter)
 		info.ExpiringDays = int(cert.NotAfter.Sub(now).Hours() / 24)
@@ -81,9 +87,11 @@ func ExtractTLSInfo(cs tls.ConnectionState, sni string) *schema.TLSInfo {
 	return info
 }
 
-func verifySystemTrust(chain []*x509.Certificate, sni string) bool {
+// verifySystemTrustDetailed separates full hostname+time+chain trust (TrustedCA) from issuer
+// chain trust against the system WebPKI root store (ChainTrusted) and hostname mismatch (PR-10).
+func verifySystemTrustDetailed(chain []*x509.Certificate, host string) (trustedCA, chainTrusted, hostnameMismatch bool) {
 	if len(chain) == 0 {
-		return false
+		return false, false, false
 	}
 	intermediates := x509.NewCertPool()
 	for _, c := range chain[1:] {
@@ -91,13 +99,37 @@ func verifySystemTrust(chain []*x509.Certificate, sni string) bool {
 	}
 	opts := x509.VerifyOptions{
 		Intermediates: intermediates,
-		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
-	if sni != "" && net.ParseIP(sni) == nil {
-		opts.DNSName = sni
+	if host != "" {
+		// Go's x509.Verify supports both DNS names and IP literals in DNSName (verifying IP SANs for IPs).
+		opts.DNSName = host
 	}
 	_, err := chain[0].Verify(opts)
-	return err == nil
+	if err == nil {
+		return true, true, false
+	}
+	var hostErr x509.HostnameError
+	if errors.As(err, &hostErr) {
+		hostnameMismatch = true
+	} else if host != "" && chain[0].VerifyHostname(host) != nil {
+		// PR-10: Detect hostname mismatch independently even when expiration or untrusted-CA fails Verify first.
+		hostnameMismatch = true
+	}
+	// Independently verify whether the certificate chain roots in a publicly trusted CA
+	// (ignoring hostname mismatch and expiration) so ZLint keeps WebPKI policy errors active.
+	chainOpts := x509.VerifyOptions{
+		Intermediates: intermediates,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	if !chain[0].NotBefore.IsZero() && !chain[0].NotAfter.IsZero() && chain[0].NotAfter.After(chain[0].NotBefore) {
+		mid := chain[0].NotBefore.Add(chain[0].NotAfter.Sub(chain[0].NotBefore) / 2)
+		chainOpts.CurrentTime = mid
+	}
+	if _, cerr := chain[0].Verify(chainOpts); cerr == nil {
+		chainTrusted = true
+	}
+	return false, chainTrusted, hostnameMismatch
 }
 
 func publicKeyInfo(cert *x509.Certificate) (string, int) {
@@ -318,7 +350,13 @@ func sendRawClientHello(ctx context.Context, addr string, clientHello []byte, ti
 		return nil, err
 	}
 	defer func() { _ = conn.Close() }()
-	_ = conn.SetDeadline(time.Now().Add(timeout))
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stopCancel()
+	dl := time.Now().Add(timeout)
+	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
+		dl = ctxDL
+	}
+	_ = conn.SetDeadline(dl)
 	if _, err := conn.Write(clientHello); err != nil {
 		return nil, err
 	}
@@ -373,6 +411,20 @@ var jarmNo13Ciphers = []uint16{
 }
 
 var jarm13Ciphers = []uint16{
+	0x1301, 0x1302, 0x1303, 0x1304, 0x1305,
+}
+
+// jarmCipherLookup is the exact official Salesforce jarm.py cipher_bytes() table:
+// the 64 non-TLS-1.3 ciphers sorted numerically ascending followed by the 5 TLS 1.3 ciphers (1-based hex 01..45).
+var jarmCipherLookup = []uint16{
+	0x0004, 0x0005, 0x0007, 0x000a, 0x0016, 0x002f, 0x0033, 0x0035,
+	0x0039, 0x003c, 0x003d, 0x0041, 0x0045, 0x0067, 0x006b, 0x0084,
+	0x0088, 0x009a, 0x009c, 0x009d, 0x009e, 0x009f, 0x00ba, 0x00be,
+	0x00c0, 0x00c4, 0xc007, 0xc008, 0xc009, 0xc00a, 0xc011, 0xc012,
+	0xc013, 0xc014, 0xc023, 0xc024, 0xc027, 0xc028, 0xc02b, 0xc02c,
+	0xc02f, 0xc030, 0xc060, 0xc061, 0xc072, 0xc073, 0xc076, 0xc077,
+	0xc09c, 0xc09d, 0xc09e, 0xc09f, 0xc0a0, 0xc0a1, 0xc0a2, 0xc0a3,
+	0xc0ac, 0xc0ad, 0xc0ae, 0xc0af, 0xcc13, 0xcc14, 0xcca8, 0xcca9,
 	0x1301, 0x1302, 0x1303, 0x1304, 0x1305,
 }
 
@@ -564,7 +616,7 @@ func jarmFuzzyHash(rawResponses []string) string {
 	}
 
 	var fuzzy strings.Builder
-	var extParts []string
+	var alpnsAndExt strings.Builder
 	verMap := map[string]string{
 		"0300": "a", "0301": "b", "0302": "c", "0303": "d", "0304": "e",
 	}
@@ -572,7 +624,6 @@ func jarmFuzzyHash(rawResponses []string) string {
 		parts := strings.Split(r, "|")
 		if len(parts) < 4 || parts[0] == "" {
 			fuzzy.WriteString("000")
-			extParts = append(extParts, "")
 			continue
 		}
 		cipherHex := parts[0]
@@ -580,21 +631,19 @@ func jarmFuzzyHash(rawResponses []string) string {
 		alpn := parts[2]
 		exts := parts[3]
 
-		// Salesforce JARM 2-char cipher index in jarmAllCiphers (1-based hex), or "ff" if unknown
+		// Salesforce jarm.py cipher_bytes(): 1-based hex index in sorted jarmCipherLookup,
+		// or len(jarmCipherLookup)+1 ("46") for any non-empty unlisted cipher suite (empty -> "00").
 		cCode := "00"
-		if cv, err := hex.DecodeString(cipherHex); err == nil && len(cv) == 2 {
-			u := binary.BigEndian.Uint16(cv)
-			idx := 0
-			for i, known := range jarmAllCiphers {
-				if known == u {
-					idx = i + 1
-					break
+		if cipherHex != "" {
+			cCode = fmt.Sprintf("%02x", len(jarmCipherLookup)+1)
+			if cv, err := hex.DecodeString(cipherHex); err == nil && len(cv) == 2 {
+				u := binary.BigEndian.Uint16(cv)
+				for i, known := range jarmCipherLookup {
+					if known == u {
+						cCode = fmt.Sprintf("%02x", i+1)
+						break
+					}
 				}
-			}
-			if idx > 0 {
-				cCode = fmt.Sprintf("%02x", idx)
-			} else {
-				cCode = "ff"
 			}
 		}
 		vCode := verMap[verHex]
@@ -603,14 +652,12 @@ func jarmFuzzyHash(rawResponses []string) string {
 		}
 		fuzzy.WriteString(cCode)
 		fuzzy.WriteString(vCode)
-		if alpn != "" || exts != "" {
-			extParts = append(extParts, alpn+"-"+exts)
-		} else {
-			extParts = append(extParts, "")
-		}
+		// Official Salesforce jarm.py: alpns_and_ext += components[2] + components[3] (direct concat, no delimiter).
+		alpnsAndExt.WriteString(alpn)
+		alpnsAndExt.WriteString(exts)
 	}
 
-	sum := sha256.Sum256([]byte(strings.Join(extParts, ",")))
+	sum := sha256.Sum256([]byte(alpnsAndExt.String()))
 	return fuzzy.String() + hex.EncodeToString(sum[:16])
 }
 
@@ -665,16 +712,14 @@ func ComputeJARM(ctx context.Context, addr, sni string, timeout time.Duration) s
 	wg.Wait()
 
 	hash := jarmFuzzyHash(rawResponses)
-	jarmCacheMu.Lock()
-	if len(jarmCache) >= 50000 {
-		clear(jarmCache)
+	// Never cache all-zero failed JARM hashes caused by transient timeouts or network errors.
+	if hash != strings.Repeat("0", 62) {
+		jarmCacheMu.Lock()
+		if len(jarmCache) >= 50000 {
+			clear(jarmCache)
+		}
+		jarmCache[cacheKey] = hash
+		jarmCacheMu.Unlock()
 	}
-	jarmCache[cacheKey] = hash
-	jarmCacheMu.Unlock()
 	return hash
-}
-
-// ComputeFastJARM is retained for backwards compatibility and delegates to standard 10-probe ComputeJARM.
-func ComputeFastJARM(ctx context.Context, addr, sni string, timeout time.Duration) string {
-	return ComputeJARM(ctx, addr, sni, timeout)
 }

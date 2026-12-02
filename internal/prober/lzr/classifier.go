@@ -24,6 +24,7 @@ type Classifier struct {
 	mu                sync.Mutex
 	maxOpenPortsPerIP int
 	ipOpenCounts      map[string]int
+	ipSeenPorts       map[string]map[uint16]struct{}
 	readTimeout       time.Duration
 }
 
@@ -38,6 +39,7 @@ func NewClassifier(maxOpenPortsPerIP int, readTimeout time.Duration) *Classifier
 	return &Classifier{
 		maxOpenPortsPerIP: maxOpenPortsPerIP,
 		ipOpenCounts:      make(map[string]int),
+		ipSeenPorts:       make(map[string]map[uint16]struct{}),
 		readTimeout:       readTimeout,
 	}
 }
@@ -60,6 +62,7 @@ func (c *Classifier) RecordOpenPortForTask(taskID, ip string) (suspectFake bool)
 		evict := maxTrackedIPs / 2
 		for k := range c.ipOpenCounts {
 			delete(c.ipOpenCounts, k)
+			delete(c.ipSeenPorts, k)
 			evict--
 			if evict <= 0 {
 				break
@@ -68,6 +71,57 @@ func (c *Classifier) RecordOpenPortForTask(taskID, ip string) (suspectFake bool)
 	}
 	c.ipOpenCounts[key]++
 	return c.ipOpenCounts[key] > c.maxOpenPortsPerIP
+}
+
+// RecordOpenPortForTarget deduplicates (taskID, ip, port) so retransmitted SYN-ACKs or repeated
+// hits on the same open port never falsely trip the per-IP fake-port circuit breaker.
+func (c *Classifier) RecordOpenPortForTarget(taskID, ip string, port uint16) (suspectFake bool) {
+	return c.RecordOpenPortForTargetWithLimit(taskID, ip, port, 0)
+}
+
+// RecordOpenPortForTargetWithLimit tracks open port counts per (taskID, ip), honoring an optional
+// per-task MaxOpenPortsPerIP override propagated from control/discovery (CT-03/CT-07).
+func (c *Classifier) RecordOpenPortForTargetWithLimit(taskID, ip string, port uint16, limit int) (suspectFake bool) {
+	effectiveLimit := c.maxOpenPortsPerIP
+	if limit > 0 {
+		effectiveLimit = limit
+	}
+	key := ip
+	if taskID != "" {
+		key = taskID + "|" + ip
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ipOpenCounts[key] > effectiveLimit {
+		return true
+	}
+	if len(c.ipOpenCounts) >= maxTrackedIPs {
+		evict := maxTrackedIPs / 2
+		for k := range c.ipOpenCounts {
+			delete(c.ipOpenCounts, k)
+			delete(c.ipSeenPorts, k)
+			evict--
+			if evict <= 0 {
+				break
+			}
+		}
+	}
+	seen := c.ipSeenPorts[key]
+	if seen == nil {
+		seen = make(map[uint16]struct{}, 8)
+		c.ipSeenPorts[key] = seen
+	}
+	if _, exists := seen[port]; exists {
+		return false
+	}
+	c.ipOpenCounts[key]++
+	if c.ipOpenCounts[key] > effectiveLimit {
+		// Release per-port map once tripped so fake-port storms stay O(1) memory per IP.
+		delete(c.ipSeenPorts, key)
+		return true
+	}
+	seen[port] = struct{}{}
+	return false
 }
 
 // ClassifyBanner inspects an initial server banner and returns a protocol hint.
@@ -80,29 +134,131 @@ func ClassifyBanner(b []byte) string {
 		return "ssh"
 	case bytes.HasPrefix(b, []byte("HTTP/1.")), bytes.HasPrefix(b, []byte("HTTP/2")):
 		return "http"
-	case bytes.HasPrefix(b, []byte("220 ")) && (bytes.Contains(bytes.ToLower(b), []byte("smtp")) || bytes.Contains(bytes.ToLower(b), []byte("esmtp"))):
+	case isSMTPBanner(b):
 		return "smtp"
-	case bytes.HasPrefix(b, []byte("220 ")) && bytes.Contains(bytes.ToLower(b), []byte("ftp")):
+	case isFTPBanner(b):
 		return "ftp"
-	case bytes.HasPrefix(b, []byte("+OK")):
+	case isPOP3Greeting(b):
 		return "pop3"
 	case bytes.HasPrefix(b, []byte("* OK")):
 		return "imap"
-	case bytes.HasPrefix(b, []byte("RFB ")):
+	case isVNCGreeting(b):
 		return "vnc"
 	case bytes.HasPrefix(b, []byte("INFO {")) && bytes.Contains(b, []byte("server_id")):
 		return "nats"
 	case bytes.HasPrefix(b, []byte("@RSYNCD:")):
 		return "rsync"
-	case bytes.HasPrefix(b, []byte("+PONG")), bytes.HasPrefix(b, []byte("-ERR ")), bytes.HasPrefix(b, []byte("-NOAUTH")):
+	case bytes.HasPrefix(b, []byte("+PONG")), bytes.HasPrefix(b, []byte("-NOAUTH")), isRedisErrorBanner(b):
 		return "redis"
-	case len(b) >= 6 && b[3] == 0x00 && (b[4] == 0x0a || b[4] == 0x09) && bytes.IndexByte(b[5:], 0x00) > 0:
+	case isMySQLGreeting(b):
 		return "mysql"
-	// Match both TLS Handshake (0x16) and TLS Alert (0x15, returned when plaintext HTTP hits an HTTPS port).
+	// Match both TLS Handshake (0x16) and TLS Alert (0x15) as generic "tls"; downstream prober
+	// upgrades client-first TLS services to HTTPS when no server-first inner banner is sent.
 	case len(b) >= 5 && (b[0] == 0x16 || b[0] == 0x15) && b[1] == 0x03 && b[2] <= 0x04:
-		return "https"
+		return "tls"
 	}
 	return ""
+}
+
+func is220Greeting(b []byte) bool {
+	return bytes.HasPrefix(b, []byte("220 ")) || bytes.HasPrefix(b, []byte("220-"))
+}
+
+func isSMTPBanner(b []byte) bool {
+	if !is220Greeting(b) {
+		return false
+	}
+	low := bytes.ToLower(b)
+	return bytes.Contains(low, []byte("esmtp")) ||
+		bytes.Contains(low, []byte("smtp")) ||
+		bytes.Contains(low, []byte("postfix")) ||
+		bytes.Contains(low, []byte("exim")) ||
+		bytes.Contains(low, []byte("sendmail"))
+}
+
+// isFTPBanner requires explicit FTP daemon/service markers rather than a bare "ftp" substring
+// so SMTP greetings whose hostname happens to start with "ftp." (e.g. "220 ftp.example.test ready")
+// are left ambiguous for Stage B live EHLO/NOOP verification instead of misrouted to FTP (LZ-02 / LZ-06).
+func isFTPBanner(b []byte) bool {
+	if !is220Greeting(b) {
+		return false
+	}
+	low := bytes.ToLower(b)
+	ftpMarkers := [][]byte{
+		[]byte("vsftpd"),
+		[]byte("proftpd"),
+		[]byte("pure-ftpd"),
+		[]byte("filezilla"),
+		[]byte("wu-ftpd"),
+		[]byte("ncftpd"),
+		[]byte("bftpd"),
+		[]byte("ftpd"),
+		[]byte("ftp server"),
+		[]byte("ftp service"),
+		[]byte("ftp daemon"),
+		[]byte("ftp ready"),
+		[]byte("(ftp)"),
+	}
+	for _, m := range ftpMarkers {
+		if bytes.Contains(low, m) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPOP3Greeting(b []byte) bool {
+	if !bytes.HasPrefix(b, []byte("+OK")) {
+		return false
+	}
+	return len(b) == 3 || b[3] == ' ' || b[3] == '\r' || b[3] == '\n'
+}
+
+// isVNCGreeting enforces RFC 6143 "RFB ddd.ddd\n" format (e.g. "RFB 003.008\n") (LZ-06).
+func isVNCGreeting(b []byte) bool {
+	if len(b) < 11 || !bytes.HasPrefix(b, []byte("RFB ")) || b[7] != '.' {
+		return false
+	}
+	for _, idx := range []int{4, 5, 6, 8, 9, 10} {
+		if b[idx] < '0' || b[idx] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isRedisErrorBanner(b []byte) bool {
+	if !bytes.HasPrefix(b, []byte("-ERR ")) {
+		return false
+	}
+	// Redis emits lowercase "-ERR unknown command..." (unlike POP3 "-ERR Authorization failed" / "-ERR Unknown command"
+	// and NATS "-ERR 'Unknown Protocol Operation'").
+	if bytes.HasPrefix(b, []byte("-ERR unknown command")) {
+		return true
+	}
+	low := bytes.ToLower(b)
+	return bytes.Contains(low, []byte("with args beginning with")) ||
+		bytes.Contains(low, []byte("wrong number of arguments")) ||
+		bytes.Contains(low, []byte("client sent auth")) ||
+		bytes.Contains(low, []byte("operation not permitted")) ||
+		bytes.Contains(low, []byte("max number of clients")) ||
+		bytes.Contains(low, []byte("loading the dataset"))
+}
+
+func isMySQLGreeting(b []byte) bool {
+	if len(b) < 12 || b[3] != 0x00 || (b[4] != 0x0a && b[4] != 0x09) {
+		return false
+	}
+	pktLen := int(b[0]) | int(b[1])<<8 | int(b[2])<<16
+	if pktLen < 10 || pktLen > 4096 {
+		return false
+	}
+	nul := bytes.IndexByte(b[5:], 0x00)
+	if nul <= 0 || nul > 64 {
+		return false
+	}
+	// MySQL/MariaDB server version strings begin with an ASCII digit (e.g. "5.7.42", "8.0.36", "10.11").
+	return b[5] >= '0' && b[5] <= '9'
 }
 
 // PreClassify opens a short-lived check for non-standard ports to identify server-first banners
@@ -175,11 +331,18 @@ func (c *Classifier) PreClassify(ctx context.Context, addr string, port uint16) 
 		return Result{}
 	}
 	defer func() { _ = conn.Close() }()
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+	defer stopCancel()
 
 	// Step 1: Wait briefly for server-initiated banner (SSH/MySQL/SMTP/FTP).
 	buf := make([]byte, 512)
 	_ = conn.SetReadDeadline(time.Now().Add(c.readTimeout))
 	n, _ := conn.Read(buf)
+	if ctx.Err() != nil {
+		return Result{}
+	}
 	if n > 0 {
 		banner := append([]byte(nil), buf[:n]...)
 		return Result{
@@ -193,11 +356,17 @@ func (c *Classifier) PreClassify(ctx context.Context, addr string, port uint16) 
 	_, _ = conn.Write([]byte("HEAD / HTTP/1.0\r\nHost: localhost\r\n\r\n"))
 	_ = conn.SetReadDeadline(time.Now().Add(c.readTimeout))
 	n, _ = conn.Read(buf)
+	if ctx.Err() != nil {
+		return Result{}
+	}
 	if n > 0 {
 		resp := append([]byte(nil), buf[:n]...)
 		hint := ClassifyBanner(resp)
-		if hint == "" && bytes.Contains(bytes.ToLower(resp), []byte("https")) {
-			hint = "https"
+		if hint == "" {
+			low := bytes.ToLower(resp)
+			if bytes.Contains(low, []byte("sent to https port")) || bytes.Contains(low, []byte("speaking plain http to an ssl")) {
+				hint = "https"
+			}
 		}
 		return Result{
 			ProtocolHint:  hint,

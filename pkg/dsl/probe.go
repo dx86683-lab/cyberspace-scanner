@@ -1,35 +1,36 @@
 package dsl
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/cyberspace-scanner/cyberspace-scanner/pkg/schema"
+	"gopkg.in/yaml.v3"
 )
 
 // ProbeTemplate defines a declarative YAML TCP/UDP protocol probe.
 type ProbeTemplate struct {
-	ID           string   `json:"id"`
-	Protocol     string   `json:"protocol"`
-	Transport    string   `json:"transport"` // "tcp" | "udp"
-	Ports        []uint16 `json:"ports"`
-	Send         string   `json:"send"`         // plain text with \r\n escapes
-	SendHex      string   `json:"send_hex"`     // raw hex payload
-	Contains     []string `json:"contains"`     // ASCII/case-insensitive substring checks
-	ContainsHex  string   `json:"contains_hex"` // raw binary prefix/substring hex match
-	Regex        string   `json:"regex"`
-	VersionRegex string   `json:"version_regex"`
-	Tags         []string `json:"tags"`
+	ID           string   `json:"id" yaml:"id"`
+	Protocol     string   `json:"protocol" yaml:"protocol"`
+	Transport    string   `json:"transport" yaml:"transport"` // "tcp" | "udp"
+	Ports        []uint16 `json:"ports" yaml:"ports"`
+	Send         string   `json:"send" yaml:"send"`                   // wire payload (use YAML double-quoted escapes e.g. "\r\n", "\x00")
+	SendHex      string   `json:"send_hex" yaml:"send_hex"`           // raw hex payload
+	Contains     []string `json:"contains" yaml:"contains"`           // ASCII/case-insensitive substring checks
+	ContainsHex  string   `json:"contains_hex" yaml:"contains_hex"`   // raw binary prefix/substring hex match
+	Regex        string   `json:"regex" yaml:"regex"`
+	VersionRegex string   `json:"version_regex" yaml:"version_regex"`
+	Tags         []string `json:"tags" yaml:"tags"`
 }
 
 type compiledProbe struct {
@@ -77,9 +78,9 @@ func LoadProbesDir(dir string) (*ProbeEngine, error) {
 // NewProbeEngine compiles declarative ProbeTemplates.
 func NewProbeEngine(templates []ProbeTemplate) (*ProbeEngine, error) {
 	pe := &ProbeEngine{probes: make([]compiledProbe, 0, len(templates))}
-	for _, tpl := range templates {
-		if tpl.ID == "" || tpl.Protocol == "" {
-			continue
+	for i, tpl := range templates {
+		if strings.TrimSpace(tpl.ID) == "" || strings.TrimSpace(tpl.Protocol) == "" {
+			return nil, fmt.Errorf("probe[%d] missing required id or protocol", i)
 		}
 		if tpl.Transport == "" {
 			tpl.Transport = "tcp"
@@ -89,7 +90,9 @@ func NewProbeEngine(templates []ProbeTemplate) (*ProbeEngine, error) {
 			portSet: make(map[uint16]bool, len(tpl.Ports)),
 		}
 		for _, p := range tpl.Ports {
-			cp.portSet[p] = true
+			if p > 0 {
+				cp.portSet[p] = true
+			}
 		}
 		if tpl.SendHex != "" {
 			b, err := hex.DecodeString(strings.ReplaceAll(tpl.SendHex, " ", ""))
@@ -98,7 +101,7 @@ func NewProbeEngine(templates []ProbeTemplate) (*ProbeEngine, error) {
 			}
 			cp.payload = b
 		} else if tpl.Send != "" {
-			cp.payload = []byte(unescapeProbeString(tpl.Send))
+			cp.payload = []byte(tpl.Send)
 		}
 		for _, c := range tpl.Contains {
 			if c != "" {
@@ -118,6 +121,9 @@ func NewProbeEngine(templates []ProbeTemplate) (*ProbeEngine, error) {
 				return nil, fmt.Errorf("probe %q invalid regex: %w", tpl.ID, err)
 			}
 			cp.re = re
+		}
+		if len(cp.lowerContains) == 0 && len(cp.containsBytes) == 0 && cp.re == nil {
+			return nil, fmt.Errorf("probe %q has no match conditions (requires contains, contains_hex, or regex)", tpl.ID)
 		}
 		if tpl.VersionRegex != "" {
 			vre, err := regexp.Compile(tpl.VersionRegex)
@@ -141,7 +147,32 @@ func (pe *ProbeEngine) Count() int {
 
 // ExecuteForPort runs matching declarative YAML probes for (transport, port) against ip:port.
 func (pe *ProbeEngine) ExecuteForPort(ctx context.Context, taskID, ip string, port uint16, transport string, timeout time.Duration) (*schema.AssetRecord, bool) {
-	return pe.execute(ctx, taskID, ip, port, transport, timeout, true)
+	if pe == nil || len(pe.probes) == 0 {
+		return nil, false
+	}
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	addr := net.JoinHostPort(ip, fmt.Sprintf("%d", port))
+
+	for i := range pe.probes {
+		cp := &pe.probes[i]
+		if cp.tpl.Transport != transport {
+			continue
+		}
+		if len(cp.portSet) > 0 && !cp.portSet[port] {
+			continue
+		}
+		resp, err := sendAndRecv(ctx, transport, addr, cp.payload, timeout)
+		if err != nil || len(resp) == 0 {
+			continue
+		}
+		if !cp.matches(resp) {
+			continue
+		}
+		return cp.buildRecord(taskID, ip, port, transport, resp), true
+	}
+	return nil, false
 }
 
 // ExecuteFallback runs declarative YAML probes regardless of default port (for LZR non-standard port detection).
@@ -173,35 +204,6 @@ func (pe *ProbeEngine) ExecuteFallback(ctx context.Context, taskID, ip string, p
 		if cp.matches(resp) {
 			return cp.buildRecord(taskID, ip, port, transport, resp), true
 		}
-	}
-	return nil, false
-}
-
-func (pe *ProbeEngine) execute(ctx context.Context, taskID, ip string, port uint16, transport string, timeout time.Duration, restrictPort bool) (*schema.AssetRecord, bool) {
-	if pe == nil || len(pe.probes) == 0 {
-		return nil, false
-	}
-	if timeout <= 0 {
-		timeout = 2 * time.Second
-	}
-	addr := net.JoinHostPort(ip, fmt.Sprintf("%d", port))
-
-	for i := range pe.probes {
-		cp := &pe.probes[i]
-		if cp.tpl.Transport != transport {
-			continue
-		}
-		if restrictPort && len(cp.portSet) > 0 && !cp.portSet[port] {
-			continue
-		}
-		resp, err := sendAndRecv(ctx, transport, addr, cp.payload, timeout)
-		if err != nil || len(resp) == 0 {
-			continue
-		}
-		if !cp.matches(resp) {
-			continue
-		}
-		return cp.buildRecord(taskID, ip, port, transport, resp), true
 	}
 	return nil, false
 }
@@ -273,115 +275,40 @@ func sendAndRecv(ctx context.Context, network, addr string, payload []byte, time
 	return nil, err
 }
 
-// unescapeProbeString decodes \r, \n, \t, \0, \\, and \xNN hex escapes into raw wire bytes.
-func unescapeProbeString(s string) string {
-	var out strings.Builder
-	out.Grow(len(s))
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\\' && i+1 < len(s) {
-			switch s[i+1] {
-			case 'r':
-				out.WriteByte('\r')
-				i++
-				continue
-			case 'n':
-				out.WriteByte('\n')
-				i++
-				continue
-			case 't':
-				out.WriteByte('\t')
-				i++
-				continue
-			case '0':
-				out.WriteByte(0x00)
-				i++
-				continue
-			case '\\':
-				out.WriteByte('\\')
-				i++
-				continue
-			case 'x', 'X':
-				if i+3 < len(s) {
-					if v, err := strconv.ParseUint(s[i+2:i+4], 16, 8); err == nil {
-						out.WriteByte(byte(v))
-						i += 3
-						continue
-					}
-				}
-			}
-		}
-		out.WriteByte(s[i])
-	}
-	return out.String()
-}
-
 func parseProbeYAMLFile(path string) ([]ProbeTemplate, error) {
-	f, err := os.Open(path)
+	if fi, err := os.Stat(path); err == nil && fi.Size() > maxRuleFileBytes {
+		return nil, fmt.Errorf("%s: probe file size %d exceeds limit %d bytes", path, fi.Size(), maxRuleFileBytes)
+	}
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = f.Close() }()
+	raw = bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf"))
 
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	var list []ProbeTemplate
-	var cur *ProbeTemplate
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		rawLine := sc.Text()
-		indent := len(rawLine) - len(strings.TrimLeft(rawLine, " "))
-		line := strings.TrimSpace(rawLine)
-		if line == "" || strings.HasPrefix(line, "#") {
+	sawDoc := false
+	for {
+		var node yaml.Node
+		if err := dec.Decode(&node); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, fmt.Errorf("yaml: decode %s: %w", path, err)
+		}
+		if node.Kind == 0 || (node.Kind == yaml.DocumentNode && len(node.Content) == 1 && node.Content[0].Tag == "!!null") {
 			continue
 		}
-		if indent == 0 && strings.HasPrefix(line, "- ") {
-			if cur != nil {
-				list = append(list, *cur)
-			}
-			cur = &ProbeTemplate{}
-			line = strings.TrimSpace(strings.TrimPrefix(line, "- "))
+		sawDoc = true
+		lowercaseYAMLMappingKeys(&node)
+		var docItems []ProbeTemplate
+		if err := node.Decode(&docItems); err != nil {
+			return nil, fmt.Errorf("yaml: decode probes in %s: %w", path, err)
 		}
-		if cur == nil {
-			continue
-		}
-		colon := strings.IndexByte(line, ':')
-		if colon <= 0 {
-			continue
-		}
-		key := strings.TrimSpace(line[:colon])
-		val := unquoteYAML(strings.TrimSpace(line[colon+1:]))
-		switch key {
-		case "id":
-			cur.ID = val
-		case "protocol":
-			cur.Protocol = val
-		case "transport":
-			cur.Transport = val
-		case "send":
-			cur.Send = val
-		case "send_hex":
-			cur.SendHex = val
-		case "contains_hex":
-			cur.ContainsHex = val
-		case "regex":
-			cur.Regex = val
-		case "version_regex":
-			cur.VersionRegex = val
-		case "contains":
-			rawItems := parseInlineList(val)
-			for _, item := range rawItems {
-				cur.Contains = append(cur.Contains, unescapeProbeString(item))
-			}
-		case "tags":
-			cur.Tags = parseInlineList(val)
-		case "ports":
-			for _, item := range parseInlineList(val) {
-				if p, err := strconv.Atoi(item); err == nil && p > 0 && p <= 65535 {
-					cur.Ports = append(cur.Ports, uint16(p))
-				}
-			}
-		}
+		list = append(list, docItems...)
 	}
-	if cur != nil {
-		list = append(list, *cur)
+	if sawDoc && len(list) == 0 {
+		return nil, fmt.Errorf("yaml: no probe entries found in %s", path)
 	}
-	return list, sc.Err()
+	return list, nil
 }

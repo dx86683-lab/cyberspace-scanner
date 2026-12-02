@@ -297,21 +297,14 @@ func TestLLMMinerVertexAutoGlobalAndTieredUpgrade(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunCrawlPipeline KEV escalation failed: %v", err)
 	}
-	if rep2.Passed != 1 || rep2.PassedUpgrade != 1 {
-		t.Fatalf("expected KEV product to pass via gemini-4-argon upgrade + global auto-discovery, got %+v", rep2)
+	// CG-02: LLM-only self-synthesized rules MUST stage to Drafts (SelfCheckHit=true, Passed=false)
+	// rather than silently promoting to formal outPath without an independent positive sample!
+	if rep2.Passed != 0 || rep2.Drafts != 1 {
+		t.Fatalf("expected LLM-only KEV upgrade rule to stage in drafts awaiting independent positive evidence, got %+v", rep2)
 	}
-
-	// Verify emitted cpe_auto.jsonl loads cleanly into real pkg/dsl.Engine and matches!
-	eng, err := dsl.LoadRulesPaths(outPath)
-	if err != nil || eng.RuleCount() != 1 {
-		t.Fatalf("dsl.LoadRulesPaths(%s): count=%d err=%v", outPath, eng.RuleCount(), err)
-	}
-	hits := eng.Match(&schema.AssetRecord{
-		Protocol: "http",
-		HTTP:     &schema.HTTPInfo{Headers: map[string]string{"X-NetGuard-Appliance": "7.2.1"}},
-	})
-	if len(hits) != 1 || !strings.Contains(hits[0].CPE, "netguard_gateway") {
-		t.Fatalf("expected real DSL engine match on auto-generated rule, got %+v", hits)
+	draftBytes, derr := os.ReadFile(draftsPath)
+	if derr != nil || !strings.Contains(string(draftBytes), `"self_check_hit":true`) || !strings.Contains(string(draftBytes), "netguard_gateway") {
+		t.Fatalf("expected upgraded Vertex LLM candidate with self_check_hit=true in %s: err=%v body=%s", draftsPath, derr, string(draftBytes))
 	}
 
 	// Verify checkpoint resume skips already-completed products on second run.
@@ -433,5 +426,95 @@ func TestGitHubRepoRelevanceAndFrameworkIconGuard(t *testing.T) {
 		if v.Passed {
 			t.Errorf("expected generic/hijack icon_hash %s to be rejected by FP gate", badHash)
 		}
+	}
+}
+
+func TestCPEGenProvenanceSelfSampleNoBoostSearchRepoForksVersionRegexAndUsage(t *testing.T) {
+	// 1. VersionRegex without capture group must be rejected; with capture group passes.
+	gate, err := NewNegativeCorpusGate("", 0.001)
+	if err != nil {
+		t.Fatalf("NewNegativeCorpusGate: %v", err)
+	}
+	wfn, _ := cpe.Parse("cpe:2.3:a:acme:superapp:*:*:*:*:*:*:*:*")
+	baseRule := dsl.Rule{
+		ID:           "fp-acme-superapp",
+		Product:      "Acme SuperApp",
+		Category:     "web-app",
+		Protocol:     "http",
+		CPE:          "cpe:2.3:a:acme:superapp:${version}:*:*:*:*:*:*:*",
+		Matchers:     []dsl.Matcher{{Field: "headers", Contains: []string{"x-acme-superapp:"}}},
+		VersionRegex: `[0-9]+\.[0-9]+`, // missing capture group!
+	}
+	if v := gate.Evaluate(baseRule, wfn, nil); v.Passed {
+		t.Fatalf("expected VersionRegex without capture group to fail gate, got %+v", v)
+	}
+	baseRule.VersionRegex = `X-Acme-SuperApp:\s*([0-9]+\.[0-9]+)`
+
+	// 2. LLM self-synthesized PositiveSample must NOT earn +10 QualityScore or PositiveHit=true.
+	pos := &schema.AssetRecord{
+		Protocol: "http",
+		HTTP:     &schema.HTTPInfo{StatusCode: 200, Headers: map[string]string{"X-Acme-SuperApp": "2.4"}},
+	}
+	vReal := gate.EvaluateCandidate(&MinedCandidate{Rule: baseRule, PositiveSample: pos, SampleSource: "independent_holdout", IndependentHoldout: true}, wfn)
+	vUnverified := gate.EvaluateCandidate(&MinedCandidate{Rule: baseRule, PositiveSample: pos}, wfn)
+	vSelf := gate.EvaluateCandidate(&MinedCandidate{Rule: baseRule, PositiveSample: pos, SelfSynthesized: true}, wfn)
+	if !vReal.Passed || !vReal.PositiveHit || !vReal.IndependentHoldout || vReal.QualityScore != 80 {
+		t.Fatalf("independent holdout candidate verdict unexpected: %+v", vReal)
+	}
+	if vUnverified.Passed || vUnverified.PositiveHit || !vUnverified.SelfCheckHit || vUnverified.IndependentHoldout {
+		t.Fatalf("candidate with empty sample_source must fail closed on production gate: %+v", vUnverified)
+	}
+	if vSelf.Passed || vSelf.PositiveHit || !vSelf.SelfCheckHit || vSelf.QualityScore != 70 {
+		t.Fatalf("self-synthesized LLM candidate must NOT pass production gate or receive +10 boost: %+v", vSelf)
+	}
+
+	// 3. GitHubMiner.searchRepo must skip forks, archived repos, and unrelated owners.
+	ghAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"items": []map[string]any{
+				{"full_name": "acme/superapp-fork", "name": "superapp", "stargazers_count": 500, "fork": true, "archived": false},
+				{"full_name": "acme/superapp-old", "name": "superapp", "stargazers_count": 400, "fork": false, "archived": true},
+				{"full_name": "randomuser/superapp", "name": "superapp", "stargazers_count": 300, "fork": false, "archived": false},
+				{"full_name": "acme/superapp", "name": "superapp", "stargazers_count": 120, "fork": false, "archived": false},
+			},
+		})
+	}))
+	defer ghAPI.Close()
+	gm := NewGitHubMiner(nil, true)
+	gm.APIBaseURL = ghAPI.URL
+	gotRepo, err := gm.searchRepo(context.Background(), CPEProduct{WFN: wfn, Title: "Acme SuperApp"})
+	if err != nil || gotRepo != "acme/superapp" {
+		t.Fatalf("searchRepo expected acme/superapp (skipping fork/archived/unrelated), got %q err=%v", gotRepo, err)
+	}
+
+	// 4. LLMMiner populates EvidenceTier/Provenance and accumulates token usage metrics.
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message": map[string]string{
+					"content": `{"fingerprintable":true,"product_name":"Acme SuperApp","category":"web-app","protocol":"http","condition":"or","confidence":84,"version_regex":"X-Acme-SuperApp:\\s*([0-9]+\\.[0-9]+)","matchers":[{"field":"headers","contains":["x-acme-superapp:"]}],"positive_sample":{"headers":{"X-Acme-SuperApp":"2.4"}}}`,
+				},
+			}},
+			"usage": map[string]any{
+				"prompt_tokens":           420,
+				"completion_tokens":       115,
+				"prompt_cache_hit_tokens": 300,
+			},
+		})
+	}))
+	defer llmSrv.Close()
+	lm := NewLLMMiner(LLMConfig{Provider: "openai", BaseURL: llmSrv.URL, APIKey: "sk-test", Model: "test-model"})
+	cand, err := lm.Mine(context.Background(), CPEProduct{
+		Key: wfn.VendorProductKey(), CPE: wfn.String(), WFN: wfn, Title: "Acme SuperApp", Category: "web-app", Protocol: "http",
+	}, "", nil)
+	if err != nil || cand == nil {
+		t.Fatalf("LLMMiner.Mine: cand=%v err=%v", cand, err)
+	}
+	if !cand.SelfSynthesized || cand.Rule.EvidenceTier != "llm-candidate" || cand.Rule.Provenance != "llm:openai/test-model" {
+		t.Fatalf("unexpected LLM candidate provenance: self=%v tier=%q prov=%q", cand.SelfSynthesized, cand.Rule.EvidenceTier, cand.Rule.Provenance)
+	}
+	pt, ct, cached := lm.Usage()
+	if pt != 420 || ct != 115 || cached != 300 {
+		t.Fatalf("unexpected LLM token usage: prompt=%d completion=%d cached=%d", pt, ct, cached)
 	}
 }

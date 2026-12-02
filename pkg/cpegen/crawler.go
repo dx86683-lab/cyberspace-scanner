@@ -42,13 +42,18 @@ type CrawlConfig struct {
 // CheckpointEntry records the final disposition of a single CPEProduct key in StatePath.
 type CheckpointEntry struct {
 	Key       string   `json:"key"`
-	CPE       string   `json:"cpe"`
-	Status    string   `json:"status"` // "passed" | "draft" | "none" | "error"
-	Stage     string   `json:"stage,omitempty"`
-	Model     string   `json:"model,omitempty"`
-	RuleID    string   `json:"rule_id,omitempty"`
-	Notes     []string `json:"notes,omitempty"`
-	Timestamp string   `json:"timestamp"`
+	CPE              string   `json:"cpe"`
+	Status           string   `json:"status"` // "passed" | "draft" | "none" | "error"
+	Stage            string   `json:"stage,omitempty"`
+	Model            string   `json:"model,omitempty"`
+	PromptVersion    string   `json:"prompt_version,omitempty"` // CG-12
+	InputTokens      int64    `json:"input_tokens,omitempty"`   // CG-12
+	OutputTokens     int64    `json:"output_tokens,omitempty"`  // CG-12
+	EstimatedCostUSD float64  `json:"estimated_cost_usd,omitempty"` // CG-12
+	SampleSource     string   `json:"sample_source,omitempty"`  // CG-13
+	RuleID           string   `json:"rule_id,omitempty"`
+	Notes            []string `json:"notes,omitempty"`
+	Timestamp        string   `json:"timestamp"`
 }
 
 // DraftRecord wraps a gate-rejected rule with its full diagnostic verdict for optional offline review.
@@ -62,19 +67,22 @@ type DraftRecord struct {
 
 // CrawlReport summarizes a completed (or gracefully interrupted) batch crawl run.
 type CrawlReport struct {
-	TotalCandidates int           `json:"total_candidates"`
-	ResumedSkipped  int           `json:"resumed_skipped"`
-	Processed       int           `json:"processed"`
-	Passed          int           `json:"passed"`
-	PassedGitHub    int           `json:"passed_github"`
-	PassedDocker    int           `json:"passed_docker"`
-	PassedLLM       int           `json:"passed_llm"`
-	PassedUpgrade   int           `json:"passed_llm_upgrade"`
-	Drafts          int           `json:"drafts"`
-	NoEvidence      int           `json:"no_evidence"`
-	Errors          int           `json:"errors"`
-	BackfilledRules int           `json:"backfilled_rules"`
-	Duration        time.Duration `json:"duration"`
+	TotalCandidates     int           `json:"total_candidates"`
+	ResumedSkipped      int           `json:"resumed_skipped"`
+	Processed           int           `json:"processed"`
+	Passed              int           `json:"passed"`
+	PassedGitHub        int           `json:"passed_github"`
+	PassedDocker        int           `json:"passed_docker"`
+	PassedLLM           int           `json:"passed_llm"`
+	PassedUpgrade       int           `json:"passed_llm_upgrade"`
+	Drafts              int           `json:"drafts"`
+	NoEvidence          int           `json:"no_evidence"`
+	Errors              int           `json:"errors"`
+	BackfilledRules     int           `json:"backfilled_rules"`
+	LLMPromptTokens     int64         `json:"llm_prompt_tokens,omitempty"`
+	LLMCompletionTokens int64         `json:"llm_completion_tokens,omitempty"`
+	LLMCachedTokens     int64         `json:"llm_cached_tokens,omitempty"`
+	Duration            time.Duration `json:"duration"`
 }
 
 // RunCrawlPipeline executes the full resumable Scheme B pipeline.
@@ -254,14 +262,24 @@ func RunCrawlPipeline(ctx context.Context, cfg CrawlConfig, existingEng *dsl.Eng
 			if cand == nil {
 				return false
 			}
-			v := gate.Evaluate(cand.Rule, prod.WFN, cand.PositiveSample)
-			bestCand = cand
-			bestVerdict = v
+			v := gate.EvaluateCandidate(cand, prod.WFN)
+			// Preserve a stronger deterministic/self-checked candidate instead of letting a weaker
+			// fallback stage overwrite it.
+			shouldReplace := bestCand == nil ||
+				(v.Passed && !bestVerdict.Passed) ||
+				(v.Passed == bestVerdict.Passed && v.SelfCheckHit && !bestVerdict.SelfCheckHit) ||
+				(v.Passed == bestVerdict.Passed && v.SelfCheckHit == bestVerdict.SelfCheckHit && v.QualityScore > bestVerdict.QualityScore)
+			if shouldReplace {
+				bestCand = cand
+				bestVerdict = v
+			}
 			return v.Passed
 		}
 
 		// Stage 2A: GitHub / Raw deterministic static artifact mining (highest precision, zero scan).
-		if cand, err := ghMiner.Mine(ctx, prod); err == nil && cand != nil {
+		if cand, err := ghMiner.Mine(ctx, prod); err != nil {
+			lastErr = err
+		} else if cand != nil {
 			if tryCandidate(cand) {
 				goto commit
 			}
@@ -273,7 +291,9 @@ func RunCrawlPipeline(ctx context.Context, cfg CrawlConfig, existingEng *dsl.Eng
 			case dockerSem <- struct{}{}:
 				cand, err := dockerMiner.Mine(ctx, prod)
 				<-dockerSem
-				if err == nil && cand != nil && tryCandidate(cand) {
+				if err != nil {
+					lastErr = err
+				} else if cand != nil && tryCandidate(cand) {
 					goto commit
 				}
 			case <-ctx.Done():
@@ -326,32 +346,51 @@ func RunCrawlPipeline(ctx context.Context, cfg CrawlConfig, existingEng *dsl.Eng
 		defer writeMu.Unlock()
 
 		if bestCand != nil && bestVerdict.Passed {
-			if !seenRuleIDs[bestCand.Rule.ID] {
-				seenRuleIDs[bestCand.Rule.ID] = true
+			if seenRuleIDs[bestCand.Rule.ID] {
+				cp.Status = "existing"
+				cp.RuleID = bestCand.Rule.ID
+				cp.Notes = []string{"duplicate rule_id " + bestCand.Rule.ID}
+			} else {
 				if outFile != nil {
-					if b, merr := json.Marshal(bestCand.Rule); merr == nil {
-						_, _ = outFile.Write(append(b, '\n'))
+					b, merr := json.Marshal(bestCand.Rule)
+					if merr != nil {
+						errCnt.Add(1)
+						cp.Status = "error"
+						cp.Notes = []string{"marshal rule: " + merr.Error()}
+						return
+					}
+					if _, werr := outFile.Write(append(b, '\n')); werr != nil {
+						// Never count or checkpoint a rule whose output write failed.
+						errCnt.Add(1)
+						cp.Status = "error"
+						cp.Notes = []string{"write outFile: " + werr.Error()}
+						return
 					}
 				}
+				seenRuleIDs[bestCand.Rule.ID] = true
+				passedCnt.Add(1)
+				switch bestCand.Stage {
+				case "github":
+					passedGH.Add(1)
+				case "docker":
+					passedDocker.Add(1)
+				case "llm":
+					passedLLM.Add(1)
+				case "llm_upgrade":
+					passedUpgrade.Add(1)
+				}
+				cp.Status = "passed"
+				cp.Stage = bestCand.Stage
+				cp.Model = bestCand.ModelUsed
+				cp.PromptVersion = bestCand.PromptVersion
+				cp.InputTokens = bestCand.InputTokens
+				cp.OutputTokens = bestCand.OutputTokens
+				cp.EstimatedCostUSD = bestCand.EstimatedCostUSD
+				cp.SampleSource = bestVerdict.SampleSource
+				cp.RuleID = bestCand.Rule.ID
+				cp.Notes = bestCand.EvidenceNotes
 			}
-			passedCnt.Add(1)
-			switch bestCand.Stage {
-			case "github":
-				passedGH.Add(1)
-			case "docker":
-				passedDocker.Add(1)
-			case "llm":
-				passedLLM.Add(1)
-			case "llm_upgrade":
-				passedUpgrade.Add(1)
-			}
-			cp.Status = "passed"
-			cp.Stage = bestCand.Stage
-			cp.Model = bestCand.ModelUsed
-			cp.RuleID = bestCand.Rule.ID
-			cp.Notes = bestCand.EvidenceNotes
 		} else if bestCand != nil {
-			draftsCnt.Add(1)
 			if draftFile != nil {
 				dr := DraftRecord{
 					CPE:     prod.CPE,
@@ -361,12 +400,23 @@ func RunCrawlPipeline(ctx context.Context, cfg CrawlConfig, existingEng *dsl.Eng
 					Verdict: bestVerdict,
 				}
 				if b, merr := json.Marshal(dr); merr == nil {
-					_, _ = draftFile.Write(append(b, '\n'))
+					if _, werr := draftFile.Write(append(b, '\n')); werr != nil {
+						errCnt.Add(1)
+						cp.Status = "error"
+						cp.Notes = []string{"write draftFile: " + werr.Error()}
+						return
+					}
 				}
 			}
+			draftsCnt.Add(1)
 			cp.Status = "draft"
 			cp.Stage = bestCand.Stage
 			cp.Model = bestCand.ModelUsed
+			cp.PromptVersion = bestCand.PromptVersion
+			cp.InputTokens = bestCand.InputTokens
+			cp.OutputTokens = bestCand.OutputTokens
+			cp.EstimatedCostUSD = bestCand.EstimatedCostUSD
+			cp.SampleSource = bestVerdict.SampleSource
 			cp.Notes = bestVerdict.RejectionNote
 		} else if lastErr != nil {
 			errCnt.Add(1)
@@ -380,7 +430,9 @@ func RunCrawlPipeline(ctx context.Context, cfg CrawlConfig, existingEng *dsl.Eng
 		if stateFile != nil && cp.Status != "error" {
 			// Do not permanently mark transient API errors as done so next resume retries them!
 			if b, merr := json.Marshal(cp); merr == nil {
-				_, _ = stateFile.Write(append(b, '\n'))
+				if _, werr := stateFile.Write(append(b, '\n')); werr != nil {
+					errCnt.Add(1)
+				}
 			}
 		}
 	}
@@ -418,6 +470,7 @@ feedLoop:
 	report.PassedUpgrade = int(passedUpgrade.Load())
 	report.Drafts = int(draftsCnt.Load())
 	report.NoEvidence = int(noEvCnt.Load())
+	report.LLMPromptTokens, report.LLMCompletionTokens, report.LLMCachedTokens = llmMiner.Usage()
 	report.Errors = int(errCnt.Load())
 	report.Duration = time.Since(t0)
 	return report, nil

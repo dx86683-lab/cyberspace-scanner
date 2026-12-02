@@ -8,10 +8,12 @@ import (
 
 // Checkpoint stores resumable BlackRock scan progress on disk.
 type Checkpoint struct {
-	TaskID    string    `json:"task_id"`
-	NextIndex uint64    `json:"next_index"`
-	Total     uint64    `json:"total"`
-	UpdatedAt time.Time `json:"updated_at"`
+	TaskID     string    `json:"task_id"`
+	ShardID    uint64    `json:"shard_id,omitempty"`
+	ShardTotal uint64    `json:"shard_total,omitempty"`
+	NextIndex  uint64    `json:"next_index"`
+	Total      uint64    `json:"total"`
+	UpdatedAt  time.Time `json:"updated_at"`
 }
 
 // LoadCheckpoint reads a previously saved scan checkpoint if it exists.

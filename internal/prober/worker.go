@@ -3,9 +3,12 @@
 package prober
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -16,6 +19,7 @@ import (
 	"github.com/cyberspace-scanner/cyberspace-scanner/internal/prober/plugins"
 	"github.com/cyberspace-scanner/cyberspace-scanner/pkg/dsl"
 	"github.com/cyberspace-scanner/cyberspace-scanner/pkg/metrics"
+	"github.com/cyberspace-scanner/cyberspace-scanner/pkg/netengine"
 	"github.com/cyberspace-scanner/cyberspace-scanner/pkg/schema"
 	"github.com/cyberspace-scanner/cyberspace-scanner/pkg/transport"
 )
@@ -31,15 +35,117 @@ type Config struct {
 	MaxOpenPortsPerIP  int
 	ProbeEngine        *dsl.ProbeEngine
 	ScreenshotEndpoint string
+	Exclude            *netengine.ExcludeList
+	AllowAltSvcAnyPort bool // if false (default), Alt-Svc h3 only probes UDP on the same port as hit.Port
+	AllowAltSvcUDP     bool // if false (default), Alt-Svc h3 UDP probes only run when the task authorized UDP
 }
 
 // Worker consumes DiscoveryHits, runs LZR classification + StatefulProbes + YAML Probes, and emits AssetRecords.
 type Worker struct {
-	bus         transport.Bus
-	cfg         Config
-	classifier  *lzr.Classifier
-	registry    *plugins.Registry
-	probeEngine *dsl.ProbeEngine
+	bus            transport.Bus
+	cfg            Config
+	classifier     *lzr.Classifier
+	registry       *plugins.Registry
+	probeEngine    *dsl.ProbeEngine
+	cancelMu       sync.RWMutex
+	cancelledTasks map[string]struct{}
+	activeCancels  map[string]map[*context.CancelFunc]struct{}
+}
+
+// CancelTask marks taskID cancelled so both queued/incoming hits AND currently in-flight probes
+// for that distributed task are aborted immediately without publishing records (CT-05).
+func (w *Worker) CancelTask(taskID string) {
+	if taskID == "" {
+		return
+	}
+	w.cancelMu.Lock()
+	if w.cancelledTasks == nil {
+		w.cancelledTasks = make(map[string]struct{})
+	}
+	if len(w.cancelledTasks) >= 10000 {
+		w.cancelledTasks = make(map[string]struct{})
+	}
+	w.cancelledTasks[taskID] = struct{}{}
+	active := w.activeCancels[taskID]
+	delete(w.activeCancels, taskID)
+	w.cancelMu.Unlock()
+
+	for fn := range active {
+		if fn != nil && *fn != nil {
+			(*fn)()
+		}
+	}
+}
+
+func (w *Worker) attachTaskCancel(ctx context.Context, taskID string) (context.Context, func(), bool) {
+	if taskID == "" {
+		return ctx, func() {}, true
+	}
+	w.cancelMu.Lock()
+	if _, cancelled := w.cancelledTasks[taskID]; cancelled {
+		w.cancelMu.Unlock()
+		return nil, func() {}, false
+	}
+	hitCtx, cancel := context.WithCancel(ctx)
+	if w.activeCancels == nil {
+		w.activeCancels = make(map[string]map[*context.CancelFunc]struct{})
+	}
+	if w.activeCancels[taskID] == nil {
+		w.activeCancels[taskID] = make(map[*context.CancelFunc]struct{})
+	}
+	fnPtr := &cancel
+	w.activeCancels[taskID][fnPtr] = struct{}{}
+	w.cancelMu.Unlock()
+
+	release := func() {
+		cancel()
+		w.cancelMu.Lock()
+		if set := w.activeCancels[taskID]; set != nil {
+			delete(set, fnPtr)
+			if len(set) == 0 {
+				delete(w.activeCancels, taskID)
+			}
+		}
+		w.cancelMu.Unlock()
+	}
+	return hitCtx, release, true
+}
+
+func (w *Worker) isTaskCancelled(taskID string) bool {
+	if taskID == "" {
+		return false
+	}
+	w.cancelMu.RLock()
+	_, ok := w.cancelledTasks[taskID]
+	w.cancelMu.RUnlock()
+	return ok
+}
+
+func (w *Worker) startCancelListener(ctx context.Context) func() {
+	lctx, lcancel := context.WithCancel(ctx)
+	if w.bus == nil {
+		return lcancel
+	}
+	ch, err := w.bus.Subscribe(transport.TopicScanCancel, 64)
+	if err != nil {
+		return lcancel
+	}
+	go func() {
+		for {
+			select {
+			case <-lctx.Done():
+				return
+			case msg, ok := <-ch:
+				if !ok {
+					return
+				}
+				if cb, ok := msg.(*schema.CancelBroadcast); ok && cb != nil {
+					w.CancelTask(cb.TaskID)
+				}
+			}
+		}
+	}()
+	return lcancel
 }
 
 // NewWorker creates a new prober worker.
@@ -50,23 +156,83 @@ func NewWorker(bus transport.Bus, cfg Config) *Worker {
 	if cfg.ProbeTimeout <= 0 {
 		cfg.ProbeTimeout = 3 * time.Second
 	}
+	lzrTimeout := cfg.ProbeTimeout / 4
+	if lzrTimeout < 250*time.Millisecond {
+		lzrTimeout = 250 * time.Millisecond
+	}
+	if lzrTimeout > 1500*time.Millisecond {
+		lzrTimeout = 1500 * time.Millisecond
+	}
 	return &Worker{
 		bus:         bus,
 		cfg:         cfg,
-		classifier:  lzr.NewClassifier(cfg.MaxOpenPortsPerIP, 450*time.Millisecond),
+		classifier:  lzr.NewClassifier(cfg.MaxOpenPortsPerIP, lzrTimeout),
 		registry:    plugins.NewDefaultRegistry(),
 		probeEngine: cfg.ProbeEngine,
 	}
 }
 
 // Run consumes TopicScanDiscovered until closed or ctx is cancelled.
+// On a durable DeliveryBus (e.g. NATS JetStream), deliveries are Acked only after downstream publish
+// succeeds, receive InProgress() heartbeats for slow probes (>20s), and are Naked on transient failures.
 func (w *Worker) Run(ctx context.Context) error {
+	stopCancel := w.startCancelListener(ctx)
+	defer stopCancel()
+
+	if db, ok := w.bus.(transport.DeliveryBus); ok {
+		dch, err := db.SubscribeDelivery(ctx, transport.TopicScanDiscovered, 512)
+		if err != nil {
+			return err
+		}
+		var wg sync.WaitGroup
+		for i := 0; i < w.cfg.Workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case deliv, ok := <-dch:
+						if !ok {
+							return
+						}
+						hit, ok := deliv.Payload.(*schema.DiscoveryHit)
+						if !ok || hit == nil {
+							_ = deliv.Ack()
+							continue
+						}
+						// Extend AckWait periodically if a slow probe exceeds 20s (zero goroutine overhead for fast hits).
+						stopHB := startDeliveryHeartbeat(deliv, 20*time.Second)
+						perr := w.safeHandleHit(ctx, hit)
+						stopHB()
+						if ctx.Err() != nil {
+							_ = deliv.Nak(0)
+							return
+						}
+						if perr != nil {
+							_ = deliv.Nak(2 * time.Second)
+							continue
+						}
+						_ = deliv.Ack()
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		return ctx.Err()
+	}
+
 	ch, err := w.bus.Subscribe(transport.TopicScanDiscovered, 512)
 	if err != nil {
 		return err
 	}
 
-	var wg sync.WaitGroup
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+	)
 	for i := 0; i < w.cfg.Workers; i++ {
 		wg.Add(1)
 		go func() {
@@ -83,20 +249,61 @@ func (w *Worker) Run(ctx context.Context) error {
 					if !ok || hit == nil {
 						continue
 					}
-					w.handleHit(ctx, hit)
+					if err := w.safeHandleHit(ctx, hit); err != nil {
+						errMu.Lock()
+						if firstErr == nil {
+							firstErr = err
+						}
+						errMu.Unlock()
+					}
 				}
 			}
 		}()
 	}
 
 	wg.Wait()
-	return ctx.Err()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return firstErr
 }
 
-// attachHitTCP copies passive SYN-ACK TCP fingerprint metadata (p0f/JA4TS) from a DiscoveryHit
-// onto rec and marks tiny-window TCP tarpits as honeypots to suppress downstream risk false positives.
+func (w *Worker) publishProbed(ctx context.Context, rec *schema.AssetRecord) error {
+	if rec == nil || ctx.Err() != nil || w.isTaskCancelled(rec.TaskID) {
+		return nil
+	}
+	if err := w.bus.Publish(ctx, transport.TopicScanProbed, rec); err != nil {
+		if ctx.Err() == nil && !errors.Is(err, transport.ErrTopicClosed) {
+			if n := metrics.Default.BusPublishErrors.Add(1); n == 1 || n%1000 == 0 {
+				fmt.Fprintf(os.Stderr, "[prober] publish asset %s:%d failed (#%d): %v\n", rec.IP, rec.Port, n, err)
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+func (w *Worker) safeHandleHit(ctx context.Context, hit *schema.DiscoveryHit) (retErr error) {
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(os.Stderr, "[prober] recovered panic probing %s:%d: %v\n", hit.IP, hit.Port, r)
+			// PR-01: Never return nil after a plugin panic (which would cause broker ACK with zero records).
+			retErr = fmt.Errorf("prober panic probing %s:%d: %v", hit.IP, hit.Port, r)
+		}
+	}()
+	return w.handleHit(ctx, hit)
+}
+
+// attachHitTCP copies passive SYN-ACK TCP fingerprint metadata (p0f/JA4TS) and tenant ownership
+// from a DiscoveryHit onto rec, and marks tiny-window TCP tarpits as honeypots.
 func attachHitTCP(rec *schema.AssetRecord, hit *schema.DiscoveryHit) {
-	if rec == nil || hit == nil || hit.TCP == nil {
+	if rec == nil || hit == nil {
+		return
+	}
+	if rec.Tenant == "" && hit.Tenant != "" {
+		rec.Tenant = hit.Tenant
+	}
+	if hit.TCP == nil {
 		return
 	}
 	tcpCopy := *hit.TCP
@@ -109,16 +316,45 @@ func attachHitTCP(rec *schema.AssetRecord, hit *schema.DiscoveryHit) {
 	}
 }
 
-func (w *Worker) handleHit(ctx context.Context, hit *schema.DiscoveryHit) {
+func (w *Worker) handleHit(ctx context.Context, hit *schema.DiscoveryHit) error {
+	if hit == nil {
+		return nil
+	}
+	hitCtx, release, ok := w.attachTaskCancel(ctx, hit.TaskID)
+	if !ok {
+		return nil
+	}
+	defer release()
+	ctx = hitCtx
+	// Defense-in-depth scope enforcement: reject excluded IPs from both worker config and task-level policy (CT-03).
+	if w.cfg.Exclude != nil && w.cfg.Exclude.ContainsString(hit.IP) {
+		metrics.Default.DiscoveryExcluded.Add(1)
+		return nil
+	}
+	if len(hit.Exclude) > 0 {
+		taskExcl, err := netengine.NewExcludeList(hit.Exclude)
+		if err != nil {
+			// Fail closed: never probe an endpoint whose task-level exclusion policy failed to parse.
+			fmt.Fprintf(os.Stderr, "[prober] rejecting hit %s:%d due to invalid task exclude policy: %v\n", hit.IP, hit.Port, err)
+			metrics.Default.DiscoveryExcluded.Add(1)
+			return nil
+		}
+		if taskExcl.ContainsString(hit.IP) {
+			metrics.Default.DiscoveryExcluded.Add(1)
+			return nil
+		}
+	}
 	// Stateless UDP hits: route QUIC into Stage B TLS-in-QUIC stateful decryption (for X.509 cert + q13 JA4S),
-	// and pass all other classified single-packet UDP hits directly to the enricher.
-	if hit.Transport == "udp" && hit.ProtocolHint != "" {
+	// pass classified single-packet UDP hits directly to enricher, and NEVER dispatch unclassified UDP hits
+	// into TCP-only probes such as generic (PR-02).
+	if hit.Transport == "udp" {
 		if hit.ProtocolHint == "quic" {
 			if qprobe, ok := w.registry.Get("quic"); ok {
 				snis := []string{""}
 				if len(hit.SNIs) > 0 {
 					snis = hit.SNIs
 				}
+				var firstErr error
 				for _, sni := range snis {
 					rec, err := qprobe.Grab(ctx, plugins.Target{
 						TaskID:        hit.TaskID,
@@ -129,8 +365,13 @@ func (w *Worker) handleHit(ctx context.Context, hit *schema.DiscoveryHit) {
 						Timeout:       w.cfg.ProbeTimeout,
 					})
 					if err != nil || rec == nil {
+						meta := map[string]string{"probe_stage": "quic_deep_probe_fallback"}
+						if err != nil {
+							meta["probe_error"] = err.Error()
+						}
 						rec = &schema.AssetRecord{
 							TaskID:    hit.TaskID,
+							Tenant:    hit.Tenant,
 							IP:        hit.IP,
 							Port:      hit.Port,
 							Transport: "udp",
@@ -138,13 +379,40 @@ func (w *Worker) handleHit(ctx context.Context, hit *schema.DiscoveryHit) {
 							SNI:       sni,
 							Banner:    string(hit.InitialBanner),
 							Tags:      []string{"http3", "quic"},
+							Metadata:  meta,
 							ProbedAt:  time.Now().UTC(),
 						}
 					}
+					attachHitTCP(rec, hit)
 					metrics.Default.ProberCompleted.Add(1)
-					_ = w.bus.Publish(ctx, transport.TopicScanProbed, rec)
+					if perr := w.publishProbed(ctx, rec); perr != nil && firstErr == nil {
+						firstErr = perr
+					}
 				}
-				return
+				return firstErr
+			}
+		}
+		if hit.ProtocolHint != "" {
+			rec := &schema.AssetRecord{
+				TaskID:    hit.TaskID,
+				IP:        hit.IP,
+				Port:      hit.Port,
+				Transport: "udp",
+				Protocol:  hit.ProtocolHint,
+				Banner:    string(hit.InitialBanner),
+				ProbedAt:  time.Now().UTC(),
+			}
+			attachHitTCP(rec, hit)
+			metrics.Default.ProberCompleted.Add(1)
+			return w.publishProbed(ctx, rec)
+		}
+		// Unclassified UDP hit: try only UDP-capable YAML probes; never dial TCP-only plugins.
+		if w.probeEngine != nil {
+			if yrec, matched := w.probeEngine.ExecuteForPort(ctx, hit.TaskID, hit.IP, hit.Port, "udp", w.cfg.ProbeTimeout); matched && yrec != nil {
+				attachHitTCP(yrec, hit)
+				metrics.Default.ProberYAMLHits.Add(1)
+				metrics.Default.ProberCompleted.Add(1)
+				return w.publishProbed(ctx, yrec)
 			}
 		}
 		rec := &schema.AssetRecord{
@@ -152,18 +420,18 @@ func (w *Worker) handleHit(ctx context.Context, hit *schema.DiscoveryHit) {
 			IP:        hit.IP,
 			Port:      hit.Port,
 			Transport: "udp",
-			Protocol:  hit.ProtocolHint,
+			Protocol:  "unknown",
 			Banner:    string(hit.InitialBanner),
+			Metadata:  map[string]string{"probe_stage": "udp_unclassified"},
 			ProbedAt:  time.Now().UTC(),
 		}
 		attachHitTCP(rec, hit)
 		metrics.Default.ProberCompleted.Add(1)
-		_ = w.bus.Publish(ctx, transport.TopicScanProbed, rec)
-		return
+		return w.publishProbed(ctx, rec)
 	}
 
-	// Stage A: Fake-port / SYN-Proxy circuit breaker (scoped per task + bounded memory).
-	if w.classifier.RecordOpenPortForTask(hit.TaskID, hit.IP) {
+	// Stage A: Fake-port / SYN-Proxy circuit breaker (scoped per task + deduplicated per port + honors task MaxOpenPortsPerIP).
+	if w.classifier.RecordOpenPortForTargetWithLimit(hit.TaskID, hit.IP, hit.Port, hit.MaxOpenPortsPerIP) {
 		metrics.Default.ProberLZRFake.Add(1)
 		rec := &schema.AssetRecord{
 			TaskID:      hit.TaskID,
@@ -171,14 +439,14 @@ func (w *Worker) handleHit(ctx context.Context, hit *schema.DiscoveryHit) {
 			Port:        hit.Port,
 			Transport:   hit.Transport,
 			Protocol:    "suspect_fake",
+			Banner:      string(hit.InitialBanner),
 			SuspectFake: true,
 			Tags:        []string{"firewall_proxy_suspect"},
 			ProbedAt:    time.Now().UTC(),
 		}
 		attachHitTCP(rec, hit)
 		metrics.Default.ProberCompleted.Add(1)
-		_ = w.bus.Publish(ctx, transport.TopicScanProbed, rec)
-		return
+		return w.publishProbed(ctx, rec)
 	}
 
 	// Stage A: LZR fast protocol pre-classification.
@@ -207,20 +475,24 @@ func (w *Worker) handleHit(ctx context.Context, hit *schema.DiscoveryHit) {
 			attachHitTCP(rec, hit)
 			metrics.Default.ProberYAMLHits.Add(1)
 			metrics.Default.ProberCompleted.Add(1)
-			_ = w.bus.Publish(ctx, transport.TopicScanProbed, rec)
-			return
+			return w.publishProbed(ctx, rec)
 		}
 		if len(initialBanner) == 0 {
 			if rec, matched := w.probeEngine.ExecuteFallback(ctx, hit.TaskID, hit.IP, hit.Port, hit.Transport, w.cfg.ProbeTimeout, 6); matched {
 				attachHitTCP(rec, hit)
 				metrics.Default.ProberYAMLHits.Add(1)
 				metrics.Default.ProberCompleted.Add(1)
-				_ = w.bus.Publish(ctx, transport.TopicScanProbed, rec)
-				return
+				return w.publishProbed(ctx, rec)
 			}
 		}
 	}
 
+	ambiguous220 := protoHint == "" && (bytes.HasPrefix(initialBanner, []byte("220 ")) || bytes.HasPrefix(initialBanner, []byte("220-")))
+	if ambiguous220 {
+		// LZ-02: Ambiguous 220 greeting (e.g. "220 ftp.example.test ready" on a non-standard port);
+		// let live SMTP EHLO/HELO and FTP NOOP/SYST probes arbitrate instead of guessing from hostname text.
+		protoHint = "smtp"
+	}
 	if protoHint == "" {
 		protoHint = "generic"
 	}
@@ -242,8 +514,12 @@ func (w *Worker) handleHit(ctx context.Context, hit *schema.DiscoveryHit) {
 
 	var sanCandidates []string
 	var altSvcH3Ports []uint16
+	var firstPubErr error
 
 	probeSingle := func(sni string, allowSANHarvest bool) {
+		if ctx.Err() != nil || w.isTaskCancelled(hit.TaskID) {
+			return
+		}
 		target := plugins.Target{
 			TaskID:             hit.TaskID,
 			IP:                 hit.IP,
@@ -254,6 +530,9 @@ func (w *Worker) handleHit(ctx context.Context, hit *schema.DiscoveryHit) {
 			ScreenshotEndpoint: w.cfg.ScreenshotEndpoint,
 		}
 		rec, err := probe.Grab(ctx, target)
+		if ctx.Err() != nil || w.isTaskCancelled(hit.TaskID) {
+			return
+		}
 
 		// Auto-upgrade HTTP -> HTTPS when a server replies 400 "plain HTTP request was sent to HTTPS port".
 		if err == nil && rec != nil && protoHint == "http" && rec.HTTP != nil && rec.HTTP.StatusCode == 400 {
@@ -267,15 +546,64 @@ func (w *Worker) handleHit(ctx context.Context, hit *schema.DiscoveryHit) {
 			}
 		}
 
+		// Upgrade client-first generic TLS (no server-first banner such as SMTPS/IMAPS/FTPS) to HTTPS when HTTP over TLS succeeds.
+		if err == nil && rec != nil && protoHint == "tls" && strings.TrimSpace(rec.Banner) == "" {
+			if httpsProbe, ok := w.registry.Get("https"); ok {
+				if upgraded, uerr := httpsProbe.Grab(ctx, target); uerr == nil && upgraded != nil && upgraded.HTTP != nil && upgraded.HTTP.StatusCode > 0 {
+					rec = upgraded
+				}
+			}
+		}
+
 		if err != nil {
 			switch protoHint {
 			case "https":
 				if httpProbe, ok := w.registry.Get("http"); ok {
 					rec, err = httpProbe.Grab(ctx, target)
 				}
+				// Preserve non-HTTP TLS services running on 443/8443/6443 instead of dropping them to "unknown".
+				if err != nil {
+					if tlsProbe, ok := w.registry.Get("tls"); ok {
+						rec, err = tlsProbe.Grab(ctx, target)
+					}
+				}
 			case "http":
 				if httpsProbe, ok := w.registry.Get("https"); ok {
 					rec, err = httpsProbe.Grab(ctx, target)
+				}
+			case "smtp":
+				if ftpProbe, ok := w.registry.Get("ftp"); ok {
+					rec, err = ftpProbe.Grab(ctx, target)
+				}
+				if err != nil {
+					if ambiguous220 {
+						if genericProbe, ok := w.registry.Get("generic"); ok {
+							rec, err = genericProbe.Grab(ctx, target)
+						}
+					} else {
+						if httpProbe, ok := w.registry.Get("http"); ok {
+							rec, err = httpProbe.Grab(ctx, target)
+						}
+						if err != nil {
+							if httpsProbe, ok := w.registry.Get("https"); ok {
+								rec, err = httpsProbe.Grab(ctx, target)
+							}
+						}
+					}
+				}
+			case "ftp":
+				if smtpProbe, ok := w.registry.Get("smtp"); ok {
+					rec, err = smtpProbe.Grab(ctx, target)
+				}
+				if err != nil {
+					if httpProbe, ok := w.registry.Get("http"); ok {
+						rec, err = httpProbe.Grab(ctx, target)
+					}
+					if err != nil {
+						if httpsProbe, ok := w.registry.Get("https"); ok {
+							rec, err = httpsProbe.Grab(ctx, target)
+						}
+					}
 				}
 			default:
 				if protoHint != "generic" {
@@ -292,13 +620,19 @@ func (w *Worker) handleHit(ctx context.Context, hit *schema.DiscoveryHit) {
 			if err != nil {
 				rec = &schema.AssetRecord{
 					TaskID:    hit.TaskID,
+					Tenant:    hit.Tenant,
 					IP:        hit.IP,
 					Port:      hit.Port,
 					Transport: hit.Transport,
 					Protocol:  "unknown",
 					SNI:       sni,
 					Banner:    string(initialBanner),
-					ProbedAt:  time.Now().UTC(),
+					Metadata: map[string]string{
+						"probe_stage":   "stage_b",
+						"protocol_hint": protoHint,
+						"probe_error":   err.Error(),
+					},
+					ProbedAt: time.Now().UTC(),
 				}
 			}
 		}
@@ -317,19 +651,29 @@ func (w *Worker) handleHit(ctx context.Context, hit *schema.DiscoveryHit) {
 		}
 
 		// Harvest Alt-Svc: h3=":port" advertisement for opportunistic QUIC/HTTP3 discovery.
-		if allowSANHarvest && rec != nil && rec.HTTP != nil {
+		// Only follow up over UDP when UDP is authorized (hit.AllowUDP || w.cfg.AllowAltSvcUDP),
+		// and by default restrict to the same port so untrusted headers cannot expand task scope.
+		if allowSANHarvest && (hit.AllowUDP || w.cfg.AllowAltSvcUDP) && rec != nil && rec.HTTP != nil {
 			if altSvc := rec.HTTP.Headers["alt-svc"]; altSvc != "" {
 				if m := reAltSvcH3Port.FindStringSubmatch(altSvc); len(m) > 1 {
 					if pNum, perr := strconv.Atoi(m[1]); perr == nil && pNum > 0 && pNum <= 65535 {
-						altSvcH3Ports = append(altSvcH3Ports, uint16(pNum))
+						uPort := uint16(pNum)
+						if w.cfg.AllowAltSvcAnyPort || uPort == hit.Port {
+							altSvcH3Ports = append(altSvcH3Ports, uPort)
+						}
 					}
 				}
 			}
 		}
 
+		if rec != nil && rec.Tenant == "" && hit.Tenant != "" {
+			rec.Tenant = hit.Tenant
+		}
 		attachHitTCP(rec, hit)
 		metrics.Default.ProberCompleted.Add(1)
-		_ = w.bus.Publish(ctx, transport.TopicScanProbed, rec)
+		if perr := w.publishProbed(ctx, rec); perr != nil && firstPubErr == nil {
+			firstPubErr = perr
+		}
 	}
 
 	for _, sni := range snis {
@@ -364,10 +708,50 @@ func (w *Worker) handleHit(ctx context.Context, hit *schema.DiscoveryHit) {
 				SNI:     h3SNI,
 				Timeout: qTimeout,
 			}); qerr == nil && qrec != nil {
+				attachHitTCP(qrec, hit)
 				metrics.Default.ProberCompleted.Add(1)
-				_ = w.bus.Publish(ctx, transport.TopicScanProbed, qrec)
+				if perr := w.publishProbed(ctx, qrec); perr != nil && firstPubErr == nil {
+					firstPubErr = perr
+				}
 			}
 		}
+	}
+	return firstPubErr
+}
+
+// startDeliveryHeartbeat lazily extends JetStream/Kafka AckWait every interval while a slow
+// probe is running, without spawning a goroutine for fast probes that finish before the first tick.
+func startDeliveryHeartbeat(deliv *transport.Delivery, interval time.Duration) func() {
+	var (
+		mu      sync.Mutex
+		stopped bool
+		timer   *time.Timer
+	)
+	var schedule func()
+	schedule = func() {
+		timer = time.AfterFunc(interval, func() {
+			mu.Lock()
+			if stopped {
+				mu.Unlock()
+				return
+			}
+			mu.Unlock()
+			_ = deliv.InProgress()
+			mu.Lock()
+			if !stopped {
+				schedule()
+			}
+			mu.Unlock()
+		})
+	}
+	schedule()
+	return func() {
+		mu.Lock()
+		stopped = true
+		if timer != nil {
+			timer.Stop()
+		}
+		mu.Unlock()
 	}
 }
 
@@ -381,7 +765,7 @@ func sanitizeSANForVHost(raw string) string {
 	if net.ParseIP(h) != nil {
 		return ""
 	}
-	for _, bad := range []string{"localhost", ".local", ".internal", ".lan", ".home", ".arpa", ".invalid", ".example"} {
+	for _, bad := range []string{"localhost", ".local", ".internal", ".lan", ".home", ".arpa", ".invalid", ".example", ".nip.io", ".sslip.io", ".xip.io", ".lvh.me"} {
 		if h == bad || strings.HasSuffix(h, bad) {
 			return ""
 		}

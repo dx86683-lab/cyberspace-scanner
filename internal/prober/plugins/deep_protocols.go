@@ -35,9 +35,11 @@ func probeSSHDeep(ctx context.Context, addr string, timeout time.Duration) (stri
 		return "", nil, err
 	}
 	defer func() { _ = conn.Close() }()
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stopCancel()
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 
-	br := bufio.NewReaderSize(conn, 4096)
+	br := bufio.NewReaderSize(conn, 1024)
 	var banner string
 	t0 := time.Now()
 	const maxPreBannerLines = 32
@@ -45,17 +47,18 @@ func probeSSHDeep(ctx context.Context, addr string, timeout time.Duration) (stri
 		if time.Since(t0) > minDuration(timeout, 1500*time.Millisecond) && lineIdx > 0 {
 			return "", nil, fmt.Errorf("ssh: slow-drip pre-banner tarpit detected")
 		}
-		line, rerr := br.ReadString('\n')
-		trimmed := strings.TrimSpace(line)
+		// ReadSlice bounds memory strictly to br's 1024-byte buffer (prevents remote OOM on non-newline floods).
+		rawLine, rerr := br.ReadSlice('\n')
+		if rerr == bufio.ErrBufferFull || len(rawLine) > 512 {
+			return "", nil, fmt.Errorf("ssh: oversized pre-banner line")
+		}
+		trimmed := strings.TrimSpace(string(rawLine))
 		if strings.HasPrefix(trimmed, "SSH-") {
 			banner = trimmed
 			break
 		}
 		if rerr != nil {
 			break
-		}
-		if len(line) > 512 {
-			return "", nil, fmt.Errorf("ssh: oversized pre-banner line")
 		}
 	}
 	if banner == "" {
@@ -403,6 +406,8 @@ func probeSMB2Deep(ctx context.Context, addr string, timeout time.Duration) (*sc
 		return nil, "", err
 	}
 	defer func() { _ = conn.Close() }()
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stopCancel()
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 
 	// Round 1: SMB2 Negotiate capped at 0x0302 (SMB 3.0.2).
@@ -879,6 +884,8 @@ func (p *TelnetProbe) Grab(ctx context.Context, target Target) (*schema.AssetRec
 		return nil, err
 	}
 	defer func() { _ = conn.Close() }()
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stopCancel()
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 
 	buf := make([]byte, 2048)
@@ -993,6 +1000,8 @@ func (p *LDAPProbe) Grab(ctx context.Context, target Target) (*schema.AssetRecor
 		return nil, err
 	}
 	defer func() { _ = conn.Close() }()
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stopCancel()
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 
 	ldapSearchRootDSE := []byte{

@@ -18,7 +18,10 @@ func TestClassifyBannerProtocols(t *testing.T) {
 		{"http1", []byte("HTTP/1.1 200 OK\r\nServer: nginx\r\n"), "http"},
 		{"http2", []byte("HTTP/2 400 Bad Request\r\n"), "http"},
 		{"smtp", []byte("220 mail.example.test ESMTP Postfix\r\n"), "smtp"},
+		{"smtp_hostname_with_ftp_ambiguous", []byte("220 ftp.example.test ready\r\n"), ""},
 		{"ftp", []byte("220 (vsFTPd 3.0.5)\r\n"), "ftp"},
+		{"ftp_multiline_filezilla", []byte("220-FileZilla Server 1.8.0\r\n"), "ftp"},
+		{"ftp_service", []byte("220 Microsoft FTP Service\r\n"), "ftp"},
 		{"pop3", []byte("+OK Dovecot ready.\r\n"), "pop3"},
 		{"imap", []byte("* OK [CAPABILITY IMAP4rev1] ready\r\n"), "imap"},
 		{"vnc", []byte("RFB 003.008\n"), "vnc"},
@@ -26,9 +29,13 @@ func TestClassifyBannerProtocols(t *testing.T) {
 		{"rsync", []byte("@RSYNCD: 31.0\n"), "rsync"},
 		{"redis_pong", []byte("+PONG\r\n"), "redis"},
 		{"redis_noauth", []byte("-NOAUTH Authentication required.\r\n"), "redis"},
+		{"redis_err", []byte("-ERR unknown command 'HEAD', with args beginning with: \r\n"), "redis"},
+		{"pop3_err_not_redis", []byte("-ERR Authorization failed\r\n"), ""},
+		{"nats_err_not_redis", []byte("-ERR 'Unknown Protocol Operation'\r\n"), ""},
 		{"mysql", []byte{0x4a, 0x00, 0x00, 0x00, 0x0a, '8', '.', '0', '.', '3', '6', 0x00}, "mysql"},
-		{"tls_handshake", []byte{0x16, 0x03, 0x03, 0x00, 0x2a}, "https"},
-		{"tls_alert", []byte{0x15, 0x03, 0x01, 0x00, 0x02}, "https"},
+		{"mysql_bogus_len_not_mysql", []byte{0x00, 0x00, 0x00, 0x00, 0x0a, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, ""},
+		{"tls_handshake", []byte{0x16, 0x03, 0x03, 0x00, 0x2a}, "tls"},
+		{"tls_alert", []byte{0x15, 0x03, 0x01, 0x00, 0x02}, "tls"},
 		{"unknown", []byte("HELLO-CUSTOM-PROTO\n"), ""},
 	}
 	for _, tc := range cases {
@@ -56,6 +63,27 @@ func TestRecordOpenPortCircuitBreakerAndTaskScoping(t *testing.T) {
 	// Default unscoped helper uses empty taskID.
 	if c.RecordOpenPort("203.0.113.6") {
 		t.Fatal("unexpected trip on first unscoped port")
+	}
+	// Duplicate hits on the same (task, ip, port) must NOT falsely trip the breaker.
+	for i := 0; i < 10; i++ {
+		if c.RecordOpenPortForTarget("task-3", "203.0.113.7", 443) {
+			t.Fatalf("duplicate hit #%d on same port 443 falsely tripped breaker", i)
+		}
+	}
+	if c.RecordOpenPortForTarget("task-3", "203.0.113.7", 80) || c.RecordOpenPortForTarget("task-3", "203.0.113.7", 22) {
+		t.Fatal("expected up to 3 distinct ports not to trip threshold=3")
+	}
+	if !c.RecordOpenPortForTarget("task-3", "203.0.113.7", 8080) {
+		t.Fatal("expected 4th distinct port to trip threshold=3")
+	}
+	// CT-03/CT-07: Task-level MaxOpenPortsPerIP override must allow >3 distinct ports when limit=6.
+	for p := uint16(1001); p <= 1006; p++ {
+		if c.RecordOpenPortForTargetWithLimit("task-high", "203.0.113.8", p, 6) {
+			t.Fatalf("task-level limit=6 unexpectedly tripped on port %d", p)
+		}
+	}
+	if !c.RecordOpenPortForTargetWithLimit("task-high", "203.0.113.8", 1007, 6) {
+		t.Fatal("expected 7th distinct port to trip task-level limit=6")
 	}
 }
 

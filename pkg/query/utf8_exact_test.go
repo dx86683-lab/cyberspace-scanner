@@ -45,8 +45,9 @@ func TestUTF8ChineseTokensEscapesExactAndDepthLimit(t *testing.T) {
 	}
 	es := eqExpr.ToESQuery()
 	termMap, ok := es["term"].(map[string]any)
-	if !ok || termMap["http.title.keyword"] != "Welcome" {
-		t.Fatalf("expected term on http.title.keyword for ==, got %#v", es)
+	kwSpec, kwOK := termMap["http.title.keyword"].(map[string]any)
+	if !ok || !kwOK || kwSpec["value"] != "Welcome" || kwSpec["case_insensitive"] != true {
+		t.Fatalf("expected case-insensitive term on http.title.keyword for ==, got %#v", es)
 	}
 
 	// Test recursion depth DoS limit

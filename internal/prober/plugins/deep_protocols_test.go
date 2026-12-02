@@ -193,3 +193,31 @@ func TestTelnetProbeIACNegotiation(t *testing.T) {
 		t.Fatalf("unexpected TelnetProbe record: %+v", rec)
 	}
 }
+
+func TestProbeSSHDeepOversizedLineNoOOM(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		// Flood non-newline bytes to try triggering OOM in an unbounded ReadString('\n').
+		chunk := []byte(strings.Repeat("A", 4096))
+		for i := 0; i < 16; i++ {
+			if _, werr := conn.Write(chunk); werr != nil {
+				return
+			}
+		}
+	}()
+
+	_, _, err = probeSSHDeep(context.Background(), ln.Addr().String(), 2*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "oversized pre-banner line") {
+		t.Fatalf("expected oversized pre-banner line rejection, got err=%v", err)
+	}
+}

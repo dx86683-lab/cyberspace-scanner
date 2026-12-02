@@ -40,6 +40,10 @@ func (s *SearchServer) rebuildDynamicExcludesLocked() error {
 
 // handleExcludes manages live opt-out exclusions (GET/POST/DELETE /api/v1/excludes) without restart.
 func (s *SearchServer) handleExcludes(w http.ResponseWriter, r *http.Request) {
+	if tenantFromRequest(r) != "" {
+		writeJSONStatus(w, http.StatusForbidden, map[string]any{"error": "forbidden: global excludes are restricted to cluster-global principals"})
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		s.mu.RLock()
@@ -120,13 +124,17 @@ func (s *SearchServer) handleExcludes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *SearchServer) buildEntityGraph(r *http.Request) (*graph.EntityGraph, error) {
+	tenant := tenantFromRequest(r)
 	if s.os != nil {
 		expr, _ := query.Parse("")
-		_, res, err := s.os.Search(r.Context(), expr, 1, 5000)
+		_, res, err := s.os.SearchForTenant(r.Context(), expr, tenant, 1, 5000)
 		if err != nil {
 			return nil, err
 		}
 		return graph.BuildEntityGraph(res), nil
+	}
+	if tenant != "" {
+		return graph.BuildEntityGraph(s.snapshotAssetsForTenant(tenant)), nil
 	}
 	// Reuse cached EntityGraph built alongside snapshotAssets() in O(1).
 	_ = s.snapshotAssets()
@@ -212,9 +220,10 @@ func (s *SearchServer) handleVantageDiff(w http.ResponseWriter, r *http.Request)
 	}
 	ip := addr.Unmap().String()
 
+	tenant := tenantFromRequest(r)
 	var snaps []schema.AssetRecord
 	if s.os != nil {
-		h, herr := s.os.AssetHistory(r.Context(), ip, 0, 500)
+		h, herr := s.os.AssetHistoryForTenant(r.Context(), ip, 0, tenant, 500)
 		if herr != nil {
 			writeJSONStatus(w, http.StatusBadGateway, map[string]any{"error": herr.Error()})
 			return
@@ -222,7 +231,11 @@ func (s *SearchServer) handleVantageDiff(w http.ResponseWriter, r *http.Request)
 		snaps = h
 	} else {
 		s.mu.RLock()
-		snaps = append(snaps, s.history[ip]...)
+		for i := range s.history[ip] {
+			if assetVisibleToTenant(&s.history[ip][i], tenant) {
+				snaps = append(snaps, s.history[ip][i])
+			}
+		}
 		s.mu.RUnlock()
 	}
 
@@ -334,17 +347,18 @@ func (s *SearchServer) handleVulnSummary(w http.ResponseWriter, r *http.Request)
 		writeJSONStatus(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
 		return
 	}
+	tenant := tenantFromRequest(r)
 	var assets []schema.AssetRecord
 	if s.os != nil {
 		expr, _ := query.Parse("")
-		_, res, err := s.os.Search(r.Context(), expr, 1, 5000)
+		_, res, err := s.os.SearchForTenant(r.Context(), expr, tenant, 1, 5000)
 		if err != nil {
 			writeJSONStatus(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 			return
 		}
 		assets = res
 	} else {
-		assets = s.snapshotAssets()
+		assets = s.snapshotAssetsForTenant(tenant)
 	}
 
 	kevAssets := 0
@@ -397,7 +411,7 @@ func (s *SearchServer) handleCPELookup(w http.ResponseWriter, r *http.Request) {
 	online := strings.EqualFold(r.URL.Query().Get("online"), "true")
 	var corpus []schema.AssetRecord
 	if s.os == nil {
-		corpus = s.snapshotAssets()
+		corpus = s.snapshotAssetsForTenant(tenantFromRequest(r))
 	}
 	res, err := cpegen.Lookup(r.Context(), rawCPE, s.dslEngineRef(), corpus, online, "")
 	if err != nil {
@@ -425,7 +439,7 @@ func (s *SearchServer) handleCPEGenerate(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if s.os == nil {
-		req.CorpusAssets = s.snapshotAssets()
+		req.CorpusAssets = s.snapshotAssetsForTenant(tenantFromRequest(r))
 	}
 	if s.tm != nil {
 		s.tm.mu.RLock()

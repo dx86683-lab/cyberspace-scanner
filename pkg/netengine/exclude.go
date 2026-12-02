@@ -8,6 +8,20 @@ import (
 	"strings"
 )
 
+// NormalizePrefix unmaps IPv4-mapped IPv6 CIDRs (e.g. ::ffff:127.0.0.1/128 -> 127.0.0.1/32,
+// ::ffff:10.0.0.0/120 -> 10.0.0.0/24) into canonical masked IPv4 prefixes so discovery,
+// exclusions, and control-plane lifecycle checks share identical scope semantics (CT-06 / DI-08).
+func NormalizePrefix(p netip.Prefix) netip.Prefix {
+	if !p.IsValid() {
+		return p
+	}
+	p = p.Masked()
+	if p.Addr().Is4In6() && p.Bits() >= 96 {
+		return netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96).Masked()
+	}
+	return p
+}
+
 // ExcludeList filters out excluded IPv4/IPv6 addresses and CIDR prefixes in O(depth) via a dual-stack Radix Trie.
 type ExcludeList struct {
 	prefixes []netip.Prefix
@@ -62,10 +76,7 @@ func (e *ExcludeList) Add(spec string) error {
 		if err != nil {
 			return fmt.Errorf("exclude: invalid CIDR %q: %w", s, err)
 		}
-		if p.Addr().Is4In6() && p.Bits() >= 96 {
-			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
-		}
-		mp := p.Masked()
+		mp := NormalizePrefix(p)
 		e.prefixes = append(e.prefixes, mp)
 		e.trie.Insert(mp)
 		return nil
@@ -131,6 +142,19 @@ func (e *ExcludeList) Count() int {
 		return 0
 	}
 	return len(e.prefixes)
+}
+
+// Specs returns canonical CIDR string representations of all loaded exclusion prefixes
+// so control-plane dispatchers can propagate opt-out/SSRF exclusions over distributed ScanTasks.
+func (e *ExcludeList) Specs() []string {
+	if e == nil || len(e.prefixes) == 0 {
+		return nil
+	}
+	out := make([]string, len(e.prefixes))
+	for i, p := range e.prefixes {
+		out[i] = p.String()
+	}
+	return out
 }
 
 // IPv4Intervals converts all IPv4 exclusion prefixes into coalesced [Start, End] uint32 intervals

@@ -2,33 +2,37 @@ package vuln
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
+
+	"gopkg.in/yaml.v3"
 )
 
 // ExternalCVERule is the JSON/YAML schema for external CVE feeds (NVD 2.0 / OSV / CISA KEV / custom rules).
 type ExternalCVERule struct {
-	Product       string   `json:"product"`
-	Part          string   `json:"part,omitempty"` // "a" | "o" | "h" (default "a")
-	Vendor        string   `json:"vendor"`
-	CPEProduct    string   `json:"cpe_product"`
-	CVE           string   `json:"cve"`
-	CVSS          float64  `json:"cvss"`
-	Severity      string   `json:"severity"`
-	MinVersion    string   `json:"min_version,omitempty"`
-	MinExclusive  bool     `json:"min_exclusive,omitempty"`
-	MaxVersion    string   `json:"max_version,omitempty"`
-	MaxInclusive  bool     `json:"max_inclusive,omitempty"`
-	ExcludeVers   []string `json:"exclude_versions,omitempty"`
-	Summary       string   `json:"summary"`
-	KEV           bool     `json:"kev,omitempty"`
-	RansomwareUse bool     `json:"ransomware_use,omitempty"`
-	CWE           string   `json:"cwe,omitempty"`
+	Product       string   `json:"product" yaml:"product"`
+	Part          string   `json:"part,omitempty" yaml:"part,omitempty"` // "a" | "o" | "h" (default "a")
+	Vendor        string   `json:"vendor" yaml:"vendor,omitempty"`
+	CPEProduct    string   `json:"cpe_product" yaml:"cpe_product,omitempty"`
+	CVE           string   `json:"cve" yaml:"cve"`
+	CVSS          float64  `json:"cvss" yaml:"cvss"`
+	Severity      string   `json:"severity" yaml:"severity,omitempty"`
+	MinVersion    string   `json:"min_version,omitempty" yaml:"min_version,omitempty"`
+	MinExclusive  bool     `json:"min_exclusive,omitempty" yaml:"min_exclusive,omitempty"`
+	MaxVersion    string   `json:"max_version,omitempty" yaml:"max_version,omitempty"`
+	MaxInclusive  bool     `json:"max_inclusive,omitempty" yaml:"max_inclusive,omitempty"`
+	ExcludeVers   []string `json:"exclude_versions,omitempty" yaml:"exclude_versions,omitempty"`
+	Summary       string   `json:"summary" yaml:"summary,omitempty"`
+	KEV           bool     `json:"kev,omitempty" yaml:"kev,omitempty"`
+	RansomwareUse bool     `json:"ransomware_use,omitempty" yaml:"ransomware_use,omitempty"`
+	CWE           string   `json:"cwe,omitempty" yaml:"cwe,omitempty"`
 }
 
 var (
@@ -126,7 +130,9 @@ func RegisterRules(rules []ExternalCVERule) int {
 }
 
 func ruleDedupKey(r cveRule) string {
-	return r.productKey + "|" + r.cve + "|" + r.minVer + "|" + r.maxVer
+	return fmt.Sprintf("%s|%s|%s|%s|%s|%s|%t|%s|%t|%s",
+		r.cpePart, r.cpeVendor, r.cpeProduct, r.productKey, r.cve,
+		r.minVer, r.minExcl, r.maxVer, r.maxIncl, strings.Join(r.excludeVers, ","))
 }
 
 // RuleCount returns the total number of built-in + loaded external CVE rules.
@@ -137,7 +143,8 @@ func RuleCount() int {
 	return n
 }
 
-// LoadDir loads all .yaml, .yml, .json, and .jsonl CVE rule feeds from dirPath.
+// LoadDir loads all .yaml, .yml, .json, and .jsonl CVE rule feeds from dirPath atomically:
+// if any file fails to parse or read, zero rules from the directory are registered.
 func LoadDir(dirPath string) (int, error) {
 	info, err := os.Stat(dirPath)
 	if err != nil {
@@ -149,143 +156,162 @@ func LoadDir(dirPath string) (int, error) {
 	if !info.IsDir() {
 		return LoadFile(dirPath)
 	}
-	total := 0
+	var all []ExternalCVERule
 	err = filepath.Walk(dirPath, func(p string, fi os.FileInfo, werr error) error {
 		if werr != nil || fi.IsDir() {
 			return werr
 		}
 		switch strings.ToLower(filepath.Ext(p)) {
 		case ".yaml", ".yml", ".json", ".jsonl":
-			n, lerr := LoadFile(p)
+			list, lerr := parseRuleFile(p)
 			if lerr != nil {
 				return lerr
 			}
-			total += n
+			all = append(all, list...)
 		}
 		return nil
 	})
-	return total, err
+	if err != nil {
+		return 0, err
+	}
+	return RegisterRules(all), nil
 }
 
-// LoadFile loads external CVE rules from a .yaml, .yml, .json, or .jsonl file.
+const maxVulnJSONLLineBytes = 64 * 1024 * 1024 // 64 MiB cap per JSONL advisory record
+
+// LoadFile loads external CVE rules from a .yaml, .yml, .json, or .jsonl file atomically:
+// if parsing or reading fails, zero rules from the file are registered.
 func LoadFile(path string) (int, error) {
+	list, err := parseRuleFile(path)
+	if err != nil {
+		return 0, err
+	}
+	return RegisterRules(list), nil
+}
+
+func parseRuleFile(path string) ([]ExternalCVERule, error) {
 	ext := strings.ToLower(filepath.Ext(path))
 	switch ext {
 	case ".json":
 		raw, err := os.ReadFile(path)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		var list []ExternalCVERule
 		if err := json.Unmarshal(raw, &list); err != nil {
-			return 0, fmt.Errorf("vuln: parse %s: %w", path, err)
+			return nil, fmt.Errorf("vuln: parse %s: %w", path, err)
 		}
-		return RegisterRules(list), nil
+		return list, nil
 	case ".jsonl":
-		f, err := os.Open(path)
-		if err != nil {
-			return 0, err
-		}
-		defer func() { _ = f.Close() }()
-		var list []ExternalCVERule
-		sc := bufio.NewScanner(f)
-		for sc.Scan() {
-			line := strings.TrimSpace(sc.Text())
-			if line == "" {
-				continue
-			}
-			var r ExternalCVERule
-			if err := json.Unmarshal([]byte(line), &r); err == nil {
-				list = append(list, r)
-			}
-		}
-		return RegisterRules(list), sc.Err()
+		return parseJSONLRules(path)
 	case ".yaml", ".yml":
-		list, err := parseSimpleVulnYAML(path)
-		if err != nil {
-			return 0, err
-		}
-		return RegisterRules(list), nil
+		return parseSimpleVulnYAML(path)
 	default:
-		return 0, nil
+		return nil, nil
 	}
 }
 
-func parseSimpleVulnYAML(path string) ([]ExternalCVERule, error) {
+func parseJSONLRules(path string) ([]ExternalCVERule, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
-	var out []ExternalCVERule
-	var cur *ExternalCVERule
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if strings.HasPrefix(line, "- ") {
-			if cur != nil {
-				out = append(out, *cur)
+	br := bufio.NewReaderSize(f, 64*1024)
+	var list []ExternalCVERule
+	var acc []byte
+	lineNo := 0
+	for {
+		frag, rerr := br.ReadSlice('\n')
+		if errors.Is(rerr, bufio.ErrBufferFull) {
+			if len(acc)+len(frag) > maxVulnJSONLLineBytes {
+				return nil, fmt.Errorf("vuln: parse %s:%d: JSONL record exceeds 64 MiB limit", path, lineNo+1)
 			}
-			cur = &ExternalCVERule{}
-			line = strings.TrimSpace(strings.TrimPrefix(line, "- "))
-		}
-		if cur == nil {
+			acc = append(acc, frag...)
 			continue
 		}
-		k, v, ok := strings.Cut(line, ":")
-		if !ok {
-			continue
-		}
-		k = strings.ToLower(strings.TrimSpace(k))
-		v = strings.TrimSpace(v)
-		v = strings.Trim(v, `"'`)
-		switch k {
-		case "product":
-			cur.Product = v
-		case "part":
-			cur.Part = v
-		case "vendor":
-			cur.Vendor = v
-		case "cpe_product":
-			cur.CPEProduct = v
-		case "cve":
-			cur.CVE = v
-		case "cvss":
-			if fval, ferr := strconv.ParseFloat(v, 64); ferr == nil {
-				cur.CVSS = fval
+		var rawLine []byte
+		if len(acc) > 0 {
+			if len(acc)+len(frag) > maxVulnJSONLLineBytes {
+				return nil, fmt.Errorf("vuln: parse %s:%d: JSONL record exceeds 64 MiB limit", path, lineNo+1)
 			}
-		case "severity":
-			cur.Severity = v
-		case "min_version":
-			cur.MinVersion = v
-		case "min_exclusive":
-			cur.MinExclusive = strings.EqualFold(v, "true")
-		case "max_version":
-			cur.MaxVersion = v
-		case "max_inclusive":
-			cur.MaxInclusive = strings.EqualFold(v, "true")
-		case "exclude_versions":
-			trimmed := strings.Trim(v, "[]")
-			for _, part := range strings.Split(trimmed, ",") {
-				if p := strings.Trim(strings.TrimSpace(part), `"'`); p != "" {
-					cur.ExcludeVers = append(cur.ExcludeVers, p)
+			acc = append(acc, frag...)
+			rawLine = acc
+		} else {
+			rawLine = frag
+		}
+		if len(rawLine) > 0 {
+			lineNo++
+			trimmed := bytes.TrimSpace(rawLine)
+			if len(trimmed) > 0 {
+				var r ExternalCVERule
+				if err := json.Unmarshal(trimmed, &r); err != nil {
+					return nil, fmt.Errorf("vuln: parse %s:%d: %w", path, lineNo, err)
 				}
+				list = append(list, r)
 			}
-		case "summary":
-			cur.Summary = v
-		case "kev":
-			cur.KEV = strings.EqualFold(v, "true")
-		case "ransomware_use":
-			cur.RansomwareUse = strings.EqualFold(v, "true")
-		case "cwe":
-			cur.CWE = v
+		}
+		acc = acc[:0]
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				return list, nil
+			}
+			return nil, fmt.Errorf("vuln: read %s:%d: %w", path, lineNo+1, rerr)
 		}
 	}
-	if cur != nil {
-		out = append(out, *cur)
+}
+
+func lowercaseVulnYAMLKeys(n *yaml.Node) {
+	if n == nil {
+		return
 	}
-	return out, sc.Err()
+	switch n.Kind {
+	case yaml.DocumentNode, yaml.SequenceNode:
+		for _, c := range n.Content {
+			lowercaseVulnYAMLKeys(c)
+		}
+	case yaml.MappingNode:
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			if n.Content[i].Kind == yaml.ScalarNode {
+				n.Content[i].Value = strings.ToLower(strings.TrimSpace(n.Content[i].Value))
+			}
+			lowercaseVulnYAMLKeys(n.Content[i+1])
+		}
+	}
+}
+
+func parseSimpleVulnYAML(path string) ([]ExternalCVERule, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	raw = bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf"))
+
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	var out []ExternalCVERule
+	for {
+		var node yaml.Node
+		if err := dec.Decode(&node); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, fmt.Errorf("vuln: decode %s: %w", path, err)
+		}
+		if node.Kind == 0 || (node.Kind == yaml.DocumentNode && len(node.Content) == 1 && node.Content[0].Tag == "!!null") {
+			continue
+		}
+		lowercaseVulnYAMLKeys(&node)
+		normBytes, err := yaml.Marshal(&node)
+		if err != nil {
+			return nil, fmt.Errorf("vuln: normalize %s: %w", path, err)
+		}
+		strictDec := yaml.NewDecoder(bytes.NewReader(normBytes))
+		strictDec.KnownFields(true)
+		var docRules []ExternalCVERule
+		if err := strictDec.Decode(&docRules); err != nil {
+			return nil, fmt.Errorf("vuln: decode rules in %s: %w", path, err)
+		}
+		out = append(out, docRules...)
+	}
+	return out, nil
 }

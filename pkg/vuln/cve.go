@@ -1,7 +1,6 @@
 package vuln
 
 import (
-	"strconv"
 	"strings"
 
 	"github.com/cyberspace-scanner/cyberspace-scanner/pkg/cpe"
@@ -100,6 +99,56 @@ func init() {
 	}
 }
 
+// normalizeProductIdentity canonicalizes product/vendor identifiers for exact identity matching
+// across both CPE-backed and name-only enrichment paths (DS-14), preventing loose substring
+// collisions between distinct products (e.g. "fixturewidget" vs "fixturewidget studio").
+func normalizeProductIdentity(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" {
+		return ""
+	}
+	var sb strings.Builder
+	sb.Grow(len(s))
+	prevSpace := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '_' || c == '-' || c == ' ' || c == '\t' {
+			if sb.Len() > 0 && !prevSpace {
+				sb.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		sb.WriteByte(c)
+		prevSpace = false
+	}
+	return strings.TrimSpace(sb.String())
+}
+
+func matchesRuleProductByName(fpProduct, fpVendor string, r cveRule) bool {
+	wantProd := normalizeProductIdentity(fpProduct)
+	if wantProd == "" {
+		return false
+	}
+	wantVend := normalizeProductIdentity(fpVendor)
+	ruleVend := normalizeProductIdentity(r.cpeVendor)
+	if wantVend != "" && ruleVend != "" && ruleVend != "*" && wantVend != ruleVend {
+		return false
+	}
+	ruleKey := normalizeProductIdentity(r.productKey)
+	ruleCPEProd := normalizeProductIdentity(r.cpeProduct)
+	if ruleKey != "" && wantProd == ruleKey {
+		return true
+	}
+	if ruleCPEProd != "" && wantProd == ruleCPEProd {
+		return true
+	}
+	if ruleVend != "" && ruleVend != "*" && ruleCPEProd != "" && wantProd == ruleVend+" "+ruleCPEProd {
+		return true
+	}
+	return false
+}
+
 // Enrich generates standard CPE 2.3 identifiers across all 3 parts (a=application, o=OS, h=hardware)
 // and matches known CVEs via NISTIR 7696 CPE 2.3 + SemVer range matching.
 func Enrich(rec *schema.AssetRecord) ([]string, []schema.VulnMatch) {
@@ -124,43 +173,58 @@ func Enrich(rec *schema.AssetRecord) ([]string, []schema.VulnMatch) {
 	}
 
 	for _, fp := range rec.Fingerprints {
-		lp := strings.ToLower(fp.Product)
+		normProd := normalizeProductIdentity(fp.Product)
+		normVend := normalizeProductIdentity(fp.Vendor)
 		rawVer := strings.TrimSpace(strings.TrimLeft(fp.Version, "vV"))
-		cmpVer := cleanVersionForCompare(rawVer)
 
 		// 1. Prefer CPE already supplied by the CFS fingerprint rule (with version applied), otherwise derive deterministically.
-		cpeStr := cpe.ApplyVersion(fp.CPE, rawVer)
-		if cpeStr == "" {
-			for _, ent := range productCPEList {
-				if strings.Contains(lp, ent.key) {
-					cpeStr = cpe.Build("a", ent.vendor, ent.product, rawVer)
-					break
-				}
-			}
-		}
-		addCPE(cpeStr)
-
-		// 2. Match CPE 2.3 + SemVer CVE rules when a concrete version was extracted.
-		if cmpVer == "" {
-			continue
-		}
+		// When the fingerprint declares an explicit vendor, never override it with a conflicting built-in vendor CPE.
+		cpeStr := cpe.SetVersion(fp.CPE, rawVer)
 		var targetWFN cpe.WFN
 		hasWFN := false
 		if cpeStr != "" {
 			if parsed, err := cpe.Parse(cpeStr); err == nil {
 				targetWFN = parsed
 				hasWFN = true
+				// Fall back to a concrete version already embedded in the canonical CPE when fp.Version is empty.
+				if rawVer == "" && parsed.Version != "" && parsed.Version != "*" && parsed.Version != "-" {
+					rawVer = strings.TrimSpace(strings.TrimLeft(parsed.Version, "vV"))
+				}
 			}
 		}
+		if cpeStr == "" && normProd != "" {
+			for _, ent := range productCPEList {
+				if normProd == normalizeProductIdentity(ent.key) &&
+					(normVend == "" || normVend == "*" || normVend == normalizeProductIdentity(ent.vendor)) {
+					cpeStr = cpe.Build("a", ent.vendor, ent.product, rawVer)
+					if parsed, err := cpe.Parse(cpeStr); err == nil {
+						targetWFN = parsed
+						hasWFN = true
+					}
+					break
+				}
+			}
+		}
+		addCPE(cpeStr)
+
+		// 2. Match CPE 2.3 + SemVer CVE rules when a concrete version was extracted (from fp.Version or fp.CPE).
+		cmpVer := cpe.NormalizeVersion(rawVer)
+		if cmpVer == "" {
+			continue
+		}
 		for _, r := range activeCVERules() {
-			matchedProduct := strings.Contains(lp, r.productKey)
-			if !matchedProduct && hasWFN && r.cpeVendor != "" && r.cpeProduct != "" {
+			var matchedProduct bool
+			if hasWFN && r.cpeVendor != "" && r.cpeProduct != "" {
+				// Strict CPE matching when both asset fingerprint and CVE rule have concrete CPEs;
+				// prevents cross-product substring FPs (e.g., "Redis Commander" matching Redis Server CVEs).
 				part := r.cpePart
 				if part == "" {
 					part = "a"
 				}
 				pat := cpe.WFN{Part: part, Vendor: r.cpeVendor, Product: r.cpeProduct, Version: "*"}
 				matchedProduct = pat.Match(targetWFN)
+			} else {
+				matchedProduct = matchesRuleProductByName(fp.Product, fp.Vendor, r)
 			}
 			if !matchedProduct {
 				continue
@@ -209,13 +273,17 @@ func Enrich(rec *schema.AssetRecord) ([]string, []schema.VulnMatch) {
 					cwe = kEntry.CWE
 				}
 			}
+			matchedVer := fp.Version
+			if strings.TrimSpace(matchedVer) == "" {
+				matchedVer = rawVer
+			}
 			vulns = append(vulns, schema.VulnMatch{
 				CVE:           r.cve,
 				CVSS:          r.cvss,
 				Severity:      r.severity,
 				CPE:           matchCPE,
 				Product:       fp.Product,
-				Version:       fp.Version,
+				Version:       matchedVer,
 				Summary:       r.summary,
 				KEV:           isKEV,
 				RansomwareUse: ransom,
@@ -236,10 +304,23 @@ func LookupCVEsByCPE(target cpe.WFN) []schema.VulnMatch {
 		if part == "" {
 			part = "a"
 		}
+		// DS-14: Enforce CPE part compatibility (a/h/o) BEFORE any product-key fallback so a
+		// hardware-only advisory never matches an application CPE when vendor is wildcarded/unknown.
+		if target.Part != "" && target.Part != "*" && target.Part != "-" &&
+			part != "*" && part != "-" && !strings.EqualFold(part, target.Part) {
+			continue
+		}
 		pat := cpe.WFN{Part: part, Vendor: r.cpeVendor, Product: r.cpeProduct, Version: "*"}
 		tgt := cpe.WFN{Part: target.Part, Vendor: target.Vendor, Product: target.Product, Version: "*"}
-		if !pat.Match(tgt) && !tgt.Match(pat) && (wantProd == "" || wantProd == "*" || !strings.Contains(r.productKey, wantProd)) {
-			continue
+		// DS-14: Require exact NISTIR 7696 CPE match whenever the rule specifies a concrete CPE product
+		// (tgt.Match(pat) naturally honors wildcard vendor "*" while still requiring exact product equality).
+		// Only fall back to exact normalized productKey equality for legacy rules lacking cpeProduct;
+		// never use loose substring containment that conflates distinct products (e.g. r9widget vs r9widgetplus).
+		matchedCPE := pat.Match(tgt) || tgt.Match(pat)
+		if !matchedCPE {
+			if r.cpeProduct != "" || wantProd == "" || wantProd == "*" || !strings.EqualFold(strings.ReplaceAll(r.productKey, "_", " "), wantProd) {
+				continue
+			}
 		}
 		if target.Version != "" && target.Version != "*" && target.Version != "-" {
 			rng := cpe.VersionRange{ExcludeVers: r.excludeVers}
@@ -332,69 +413,4 @@ func deriveOSAndHardwareCPEs(rec *schema.AssetRecord) []string {
 		}
 	}
 	return out
-}
-
-// cleanVersionForCompare normalizes version strings for numeric SemVer comparison without corrupting
-// pre-release suffixes like "-alpha1" or "-sp1". Only converts OpenSSH patch syntax "<digit>p<digit>" -> "<digit>.<digit>".
-func cleanVersionForCompare(v string) string {
-	v = strings.TrimSpace(strings.TrimLeft(v, "vV"))
-	if v == "" {
-		return ""
-	}
-	for i := 1; i < len(v)-1; i++ {
-		if v[i] == 'p' && v[i-1] >= '0' && v[i-1] <= '9' && v[i+1] >= '0' && v[i+1] <= '9' {
-			return v[:i] + "." + v[i+1:]
-		}
-	}
-	return v
-}
-
-// compareVer compares SemVer versions, properly ordering pre-release tags ("1.0.0-rc1" < "1.0.0").
-func compareVer(a, b string) int {
-	aCore, aPre, aHasPre := strings.Cut(a, "-")
-	bCore, bPre, bHasPre := strings.Cut(b, "-")
-	pa := strings.Split(aCore, ".")
-	pb := strings.Split(bCore, ".")
-	maxLen := len(pa)
-	if len(pb) > maxLen {
-		maxLen = len(pb)
-	}
-	for i := 0; i < maxLen; i++ {
-		var va, vb int
-		if i < len(pa) {
-			va = parseLeadingInt(pa[i])
-		}
-		if i < len(pb) {
-			vb = parseLeadingInt(pb[i])
-		}
-		if va < vb {
-			return -1
-		}
-		if va > vb {
-			return 1
-		}
-	}
-	// Core numeric versions are equal: a pre-release version sorts strictly BEFORE the final release.
-	if aHasPre && !bHasPre {
-		return -1
-	}
-	if !aHasPre && bHasPre {
-		return 1
-	}
-	if aHasPre && bHasPre {
-		return strings.Compare(aPre, bPre)
-	}
-	return 0
-}
-
-func parseLeadingInt(s string) int {
-	end := 0
-	for end < len(s) && s[end] >= '0' && s[end] <= '9' {
-		end++
-	}
-	if end == 0 {
-		return 0
-	}
-	n, _ := strconv.Atoi(s[:end])
-	return n
 }

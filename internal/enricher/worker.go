@@ -2,7 +2,9 @@ package enricher
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -71,16 +73,74 @@ func (w *Worker) SetWorkers(n int) {
 }
 
 // Run processes TopicScanProbed concurrently until closed or ctx is cancelled.
+// On a durable DeliveryBus (e.g. NATS JetStream), deliveries are Acked ONLY after storage persistence
+// succeeds, and Naked for redelivery if SaveAsset/SaveEvent fails transiently.
 func (w *Worker) Run(ctx context.Context) error {
-	ch, err := w.bus.Subscribe(transport.TopicScanProbed, 512)
-	if err != nil {
-		return err
-	}
 	n := w.workers
 	if n <= 0 {
 		n = 8
 	}
-	var wg sync.WaitGroup
+	if db, ok := w.bus.(transport.DeliveryBus); ok {
+		dch, err := db.SubscribeDelivery(ctx, transport.TopicScanProbed, 512)
+		if err != nil {
+			return err
+		}
+		var wg sync.WaitGroup
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-ctx.Done():
+						for {
+							select {
+							case pending, ok := <-dch:
+								if !ok {
+									return
+								}
+								_ = pending.Nak(0)
+							default:
+								return
+							}
+						}
+					case deliv, ok := <-dch:
+						if !ok {
+							return
+						}
+						rec, ok := deliv.Payload.(*schema.AssetRecord)
+						if !ok || rec == nil {
+							_ = deliv.Ack()
+							continue
+						}
+						err := w.enrichAndSave(ctx, rec)
+						if ctx.Err() != nil {
+							_ = deliv.Nak(0)
+							return
+						}
+						if err != nil {
+							fmt.Fprintf(os.Stderr, "[enricher] persist %s failed (naking for redelivery): %v\n", rec.Key(), err)
+							_ = deliv.Nak(2 * time.Second)
+							continue
+						}
+						_ = deliv.Ack()
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		return ctx.Err()
+	}
+
+	ch, err := w.bus.Subscribe(transport.TopicScanProbed, 512)
+	if err != nil {
+		return err
+	}
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+	)
 	for i := 0; i < n; i++ {
 		wg.Add(1)
 		go func() {
@@ -97,16 +157,25 @@ func (w *Worker) Run(ctx context.Context) error {
 					if !ok || rec == nil {
 						continue
 					}
-					w.enrichAndSave(ctx, rec)
+					if err := w.enrichAndSave(ctx, rec); err != nil {
+						errMu.Lock()
+						if firstErr == nil {
+							firstErr = err
+						}
+						errMu.Unlock()
+					}
 				}
 			}
 		}()
 	}
 	wg.Wait()
-	return ctx.Err()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return firstErr
 }
 
-func (w *Worker) enrichAndSave(ctx context.Context, rec *schema.AssetRecord) {
+func (w *Worker) enrichAndSave(ctx context.Context, rec *schema.AssetRecord) error {
 	if w.vantageID != "" && rec.VantageID == "" {
 		rec.VantageID = w.vantageID
 	}
@@ -164,6 +233,13 @@ func (w *Worker) enrichAndSave(ctx context.Context, rec *schema.AssetRecord) {
 		}
 	}
 
+	// Use the asset's ProbedAt timestamp when available so redelivered records generate
+	// identical deterministic EventIDs across storage retries.
+	observedAt := rec.ProbedAt.UTC()
+	if observedAt.IsZero() {
+		observedAt = time.Now().UTC()
+	}
+
 	// 3. Certificate & TLS compliance linting (Web PKI / CABForum / RFC 5280).
 	var events []*schema.AssetEvent
 	if rec.TLS != nil {
@@ -177,7 +253,7 @@ func (w *Worker) enrichAndSave(ctx context.Context, rec *schema.AssetRecord) {
 				Port:       rec.Port,
 				Protocol:   rec.Protocol,
 				Detail:     fmt.Sprintf("TLS/X.509 lint errors: %s", strings.Join(rec.TLS.LintErrors, ", ")),
-				ObservedAt: time.Now().UTC(),
+				ObservedAt: observedAt,
 			})
 		} else if !rec.TLS.NotAfter.IsZero() && rec.TLS.ExpiringDays >= 0 && rec.TLS.ExpiringDays <= 30 {
 			events = append(events, &schema.AssetEvent{
@@ -188,7 +264,7 @@ func (w *Worker) enrichAndSave(ctx context.Context, rec *schema.AssetRecord) {
 				Port:       rec.Port,
 				Protocol:   rec.Protocol,
 				Detail:     fmt.Sprintf("X.509 certificate expires in %d days", rec.TLS.ExpiringDays),
-				ObservedAt: time.Now().UTC(),
+				ObservedAt: observedAt,
 			})
 		}
 	}
@@ -205,11 +281,12 @@ func (w *Worker) enrichAndSave(ctx context.Context, rec *schema.AssetRecord) {
 			Port:       rec.Port,
 			Protocol:   rec.Protocol,
 			Detail:     fmt.Sprintf("risk_score=%d findings=%v", rec.Risk.Score, rec.Risk.Findings),
-			ObservedAt: time.Now().UTC(),
+			ObservedAt: observedAt,
 		})
 	}
 
-	// 5. Asset Drift detection via deterministic state hash.
+	// 5. Strip internal multi-stage dedup metadata before computing final state hash and persisting.
+	rec.Fingerprints = schema.StripInternalFingerprintMetadata(rec.Fingerprints)
 	rec.StateHash = rec.ComputeStateHash()
 	if w.store != nil {
 		prevHash, exists, err := w.store.GetLastStateHash(ctx, rec.Key())
@@ -222,7 +299,7 @@ func (w *Worker) enrichAndSave(ctx context.Context, rec *schema.AssetRecord) {
 					Port:       rec.Port,
 					Protocol:   rec.Protocol,
 					Detail:     fmt.Sprintf("new service %s on %s:%d", rec.Protocol, rec.IP, rec.Port),
-					ObservedAt: time.Now().UTC(),
+					ObservedAt: observedAt,
 				})
 			} else if prevHash != rec.StateHash {
 				detail := fmt.Sprintf("state changed %s -> %s", prevHash, rec.StateHash)
@@ -240,55 +317,105 @@ func (w *Worker) enrichAndSave(ctx context.Context, rec *schema.AssetRecord) {
 					Port:       rec.Port,
 					Protocol:   rec.Protocol,
 					Detail:     detail,
-					ObservedAt: time.Now().UTC(),
+					ObservedAt: observedAt,
 				})
 			}
 		}
-		if err := w.store.SaveAsset(ctx, rec); err == nil {
-			metrics.Default.EnricherSaved.Add(1)
+		confirmedStore, isConfirmed := w.store.(storage.ConfirmedStore)
+		flushStore := func() error {
+			if cf, ok := w.store.(storage.ContextFlusher); ok {
+				return cf.Flush(ctx)
+			}
+			if sf, ok := w.store.(storage.SimpleFlusher); ok {
+				return sf.Flush()
+			}
+			return nil
 		}
-		for _, ev := range events {
-			if err := w.store.SaveEvent(ctx, ev); err == nil {
+		recordPersistFail := func(err error) {
+			if storage.IsPermanent(err) {
+				metrics.Default.RecordTaskPermanentFailed(rec.TaskID, 1)
+			} else {
+				metrics.Default.RecordTaskRedelivered(rec.TaskID, 1)
+			}
+		}
+		metrics.Default.RecordTaskBuffered(rec.TaskID, 1)
+		// BU-02 / BU-03: Persist, flush, and publish derived drift/compliance events BEFORE calling SaveAsset
+		// (which advances lastStateHash). If event persistence, event flush (e.g. 400 mapping error), or
+		// downstream event publish fails, redelivery still sees the previous state hash and retries cleanly!
+		if len(events) > 0 {
+			for _, ev := range events {
+				if ev.Tenant == "" && rec.Tenant != "" {
+					ev.Tenant = rec.Tenant
+				}
+				ev.EnsureEventID()
+				var err error
+				if isConfirmed {
+					err = confirmedStore.SaveEventConfirmed(ctx, ev)
+				} else {
+					err = w.store.SaveEvent(ctx, ev)
+				}
+				if err != nil {
+					recordPersistFail(err)
+					return err
+				}
 				metrics.Default.EnricherDriftEvent.Add(1)
 			}
-			_ = w.bus.Publish(ctx, transport.TopicAssetEvents, ev)
+			if !isConfirmed {
+				if ferr := flushStore(); ferr != nil {
+					recordPersistFail(ferr)
+					return ferr
+				}
+			}
+			metrics.Default.RecordTaskEvents(rec.TaskID, uint64(len(events)), 0)
+			if w.bus != nil {
+				for _, ev := range events {
+					if perr := w.bus.Publish(ctx, transport.TopicAssetEvents, ev); perr != nil {
+						if ctx.Err() == nil && !errors.Is(perr, transport.ErrTopicClosed) {
+							metrics.Default.RecordTaskRedelivered(rec.TaskID, 1)
+							return perr
+						}
+						continue
+					}
+					metrics.Default.RecordTaskEvents(rec.TaskID, 0, 1)
+				}
+			}
 		}
+		var saveErr error
+		if isConfirmed {
+			saveErr = confirmedStore.SaveAssetConfirmed(ctx, rec)
+		} else {
+			saveErr = w.store.SaveAsset(ctx, rec)
+		}
+		if saveErr != nil {
+			recordPersistFail(saveErr)
+			return saveErr
+		}
+		metrics.Default.EnricherSaved.Add(1)
+		// Flush asset persistence before acknowledging durable bus delivery.
+		if !isConfirmed {
+			if ferr := flushStore(); ferr != nil {
+				recordPersistFail(ferr)
+				return ferr
+			}
+		}
+		metrics.Default.RecordTaskPersisted(rec.TaskID, 1)
 	}
+	return nil
 }
 
 func mergeFingerprints(existing, added []schema.FingerprintMatch) []schema.FingerprintMatch {
 	if len(existing) == 0 {
-		return added
+		return dsl.DeduplicateMatches(added)
 	}
 	if len(added) == 0 {
-		return existing
+		return dsl.DeduplicateMatches(existing)
 	}
-	out := make([]schema.FingerprintMatch, 0, len(existing)+len(added))
-	seen := make(map[string]int, len(existing)+len(added))
-	addOne := func(m schema.FingerprintMatch) {
-		k := strings.ToLower(strings.TrimSpace(m.Product))
-		if idx, ok := seen[k]; ok {
-			if out[idx].Version == "" && m.Version != "" {
-				out[idx].Version = m.Version
-			}
-			if out[idx].CPE == "" && m.CPE != "" {
-				out[idx].CPE = m.CPE
-			}
-			if m.Confidence > out[idx].Confidence {
-				out[idx].Confidence = m.Confidence
-			}
-			return
-		}
-		seen[k] = len(out)
-		out = append(out, m)
-	}
-	for _, m := range added {
-		addOne(m)
-	}
-	for _, m := range existing {
-		addOne(m)
-	}
-	return out
+	// DS-05: Share DSL's two-pass, order-independent CPE-part-aware deduplication across stages
+	// so generic part-less evidence never merges or leaks versions into ambiguous CPE parts.
+	combined := make([]schema.FingerprintMatch, 0, len(added)+len(existing))
+	combined = append(combined, added...)
+	combined = append(combined, existing...)
+	return dsl.DeduplicateMatches(combined)
 }
 
 func appendUnique(dst []string, items ...string) []string {

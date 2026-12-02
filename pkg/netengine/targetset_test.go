@@ -1,6 +1,7 @@
 package netengine
 
 import (
+	"net"
 	"net/netip"
 	"testing"
 )
@@ -81,4 +82,39 @@ func BenchmarkIPv4TargetSetAtSlashZero(b *testing.B) {
 		sink ^= ts.At(uint64(i*7919) % total)
 	}
 	_ = sink
+}
+
+func TestIPv4TargetSetContainsAndSharedSeedSharding(t *testing.T) {
+	ex, _ := NewExcludeList([]string{"203.0.113.5/32"})
+	ts, err := NewIPv4TargetSet([]string{"203.0.113.0/28"}, ex)
+	if err != nil {
+		t.Fatalf("NewIPv4TargetSet: %v", err)
+	}
+	if !ts.Contains(IPv4ToUint32(net.ParseIP("203.0.113.4").To4())) {
+		t.Fatal("expected 203.0.113.4 in target set")
+	}
+	if ts.Contains(IPv4ToUint32(net.ParseIP("203.0.113.5").To4())) {
+		t.Fatal("expected excluded 203.0.113.5 NOT in target set")
+	}
+	if ts.Contains(IPv4ToUint32(net.ParseIP("198.51.100.1").To4())) {
+		t.Fatal("expected out-of-scope IP NOT in target set")
+	}
+
+	// Verify shared-seed BlackRock + ShardBounds covers 100% of space with 0 duplicates and 0 omissions.
+	const total uint64 = 1000
+	const shards uint64 = 4
+	seen := make([]int, total)
+	for sid := uint64(0); sid < shards; sid++ {
+		br := NewBlackRock(total, 0x20261127, 4)
+		start, end := ShardBounds(total, sid, shards)
+		for idx := start; idx < end; idx++ {
+			p := br.Permute(idx)
+			seen[p]++
+		}
+	}
+	for i, c := range seen {
+		if c != 1 {
+			t.Fatalf("index %d visited %d times across %d shards (want 1)", i, c, shards)
+		}
+	}
 }

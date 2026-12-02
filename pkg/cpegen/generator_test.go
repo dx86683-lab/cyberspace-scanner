@@ -31,7 +31,7 @@ func TestCPEGeneratorLiveSampleCorpusExistingAndDraft(t *testing.T) {
 	if res1.EvidenceMode != "live_sample" || res1.Draft || !res1.Validated || !res1.SampleHit {
 		t.Fatalf("unexpected live_sample result: mode=%s draft=%v validated=%v hit=%v", res1.EvidenceMode, res1.Draft, res1.Validated, res1.SampleHit)
 	}
-	if !strings.Contains(res1.YAML, "cpe: \"cpe:2.3:a:acme:acmeportal:${version}:*:*:*:*:*:*:*\"") {
+	if !strings.Contains(res1.YAML, "cpe:2.3:a:acme:acmeportal:${version}:*:*:*:*:*:*:*") {
 		t.Fatalf("YAML missing canonical CPE template:\n%s", res1.YAML)
 	}
 

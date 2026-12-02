@@ -38,5 +38,18 @@ func TestRealMaxMindMMDBIfPresent(t *testing.T) {
 	if gg == nil || gg.Country != "US" || gg.ASN != "AS15169" {
 		t.Fatalf("expected US/AS15169 for 8.8.8.8, got %+v", gg)
 	}
-	t.Logf("MMDB 8.8.8.8 => %+v", gg)
+	if gg.Location == nil || gg.Location.Lat < -90 || gg.Location.Lat > 90 || gg.Location.Lon < -180 || gg.Location.Lon > 180 {
+		t.Fatalf("expected valid MMDB coordinates for 8.8.8.8, got %+v", gg.Location)
+	}
+	t.Logf("MMDB 8.8.8.8 => %+v loc=%+v acc=%d", gg, gg.Location, gg.AccuracyRadius)
+
+	// Passing an ASN MMDB to LoadCityMMDB MUST fail and leave HasCityMMDB false.
+	if asnPath != "" {
+		if _, err := os.Stat(asnPath); err == nil {
+			e2 := NewDefaultEnricher()
+			if err := e2.LoadCityMMDB(asnPath); err == nil || e2.HasCityMMDB() {
+				t.Fatalf("expected LoadCityMMDB to reject ASN database %s (err=%v hasCity=%v)", asnPath, err, e2.HasCityMMDB())
+			}
+		}
+	}
 }

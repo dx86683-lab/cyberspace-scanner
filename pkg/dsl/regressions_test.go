@@ -91,8 +91,22 @@ func TestP0RegressionsHexHighBytesMultiEqualsORAndYAMLIndent(t *testing.T) {
 		}
 	}
 
-	// 3. Verify unescapeProbeString decodes \xNN hex escapes (STOMP/Git/IPFS/JetDirect)
-	if got := unescapeProbeString(`\x13/multistream/1.0.0\n\x00\x1b`); got != "\x13/multistream/1.0.0\n\x00\x1b" {
-		t.Fatalf("unescapeProbeString failed: got %x", []byte(got))
+	// 3. Verify YAML 1.2 binary escapes in bundled probes decode to exact raw wire bytes
+	pe, err := LoadProbesDir("../../templates/probes")
+	if err != nil {
+		t.Fatalf("LoadProbesDir templates/probes: %v", err)
+	}
+	if pe.Count() < 60 {
+		t.Fatalf("expected >= 60 bundled probes, got %d", pe.Count())
+	}
+	var ipfsPayload []byte
+	for _, cp := range pe.probes {
+		if cp.tpl.ID == "probe-ipfs" {
+			ipfsPayload = cp.payload
+			break
+		}
+	}
+	if string(ipfsPayload) != "\x13/multistream/1.0.0\n" {
+		t.Fatalf("probe-ipfs payload mismatch: got %x", ipfsPayload)
 	}
 }

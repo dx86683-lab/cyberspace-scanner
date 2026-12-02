@@ -1,7 +1,9 @@
 package control
 
 import (
+	"fmt"
 	"net/http"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -55,11 +57,26 @@ func (s *SearchServer) handleSimilar(w http.ResponseWriter, r *http.Request) {
 	iconHash := strings.ToLower(strings.TrimSpace(q.Get("icon_phash")))
 	field := strings.ToLower(strings.TrimSpace(q.Get("field")))
 
+	tenant := tenantFromRequest(r)
 	// Convenience pivot by ip + port to look up its stored DOMSimHash / FaviconPHash.
 	if domHash == "" && iconHash == "" && q.Get("ip") != "" {
 		targetIP := strings.TrimSpace(q.Get("ip"))
+		if addr, aerr := netip.ParseAddr(targetIP); aerr == nil {
+			targetIP = addr.Unmap().String()
+		}
 		targetPort, _ := strconv.Atoi(q.Get("port"))
-		assets := s.snapshotAssets()
+		var assets []schema.AssetRecord
+		if s.os != nil {
+			qStr := fmt.Sprintf(`ip="%s"`, targetIP)
+			if targetPort > 0 && targetPort <= 65535 {
+				qStr += fmt.Sprintf(` && port="%d"`, targetPort)
+			}
+			if expr, perr := query.Parse(qStr); perr == nil {
+				_, assets, _ = s.os.SearchForTenant(r.Context(), expr, tenant, 1, 100)
+			}
+		} else {
+			assets = s.snapshotAssetsForTenant(tenant)
+		}
 		for i := range assets {
 			if assets[i].IP == targetIP && (targetPort == 0 || int(assets[i].Port) == targetPort) && assets[i].HTTP != nil {
 				if field == "icon" && assets[i].HTTP.FaviconPHash != "" {
@@ -106,7 +123,7 @@ func (s *SearchServer) handleSimilar(w http.ResponseWriter, r *http.Request) {
 		limit = 500
 	}
 
-	var results []SimilarAssetResult
+	results := make([]SimilarAssetResult, 0)
 	if s.os != nil {
 		// Query OpenSearch via Manku pigeonhole band terms, then verify exact Hamming distance.
 		qField := "similar_dom"
@@ -118,7 +135,7 @@ func (s *SearchServer) handleSimilar(w http.ResponseWriter, r *http.Request) {
 			writeJSONStatus(w, http.StatusBadRequest, map[string]any{"error": perr.Error()})
 			return
 		}
-		_, cands, serr := s.os.Search(r.Context(), expr, 1, limit*4)
+		_, cands, serr := s.os.SearchForTenant(r.Context(), expr, tenant, 1, limit*4)
 		if serr != nil {
 			writeJSONStatus(w, http.StatusBadGateway, map[string]any{"error": serr.Error()})
 			return
@@ -154,15 +171,23 @@ func (s *SearchServer) handleSimilar(w http.ResponseWriter, r *http.Request) {
 		if targetField == "icon_phash" {
 			idx = s.iconLSH
 		}
-		matches := idx.Query(targetHash, maxDist, limit)
+		queryLimit := limit
+		if tenant != "" {
+			// Over-fetch before tenant filtering so another tenant's matching assets cannot starve caller's page.
+			queryLimit = max(limit*8, 1000)
+		}
+		matches := idx.Query(targetHash, maxDist, queryLimit)
 		s.mu.RLock()
 		for _, m := range matches {
-			if rec, ok := s.assetMap[m.Key]; ok {
+			if rec, ok := s.assetMap[m.Key]; ok && assetVisibleToTenant(&rec, tenant) {
 				results = append(results, SimilarAssetResult{
 					Distance: m.Distance,
 					Field:    targetField,
 					Asset:    rec,
 				})
+				if len(results) >= limit {
+					break
+				}
 			}
 		}
 		s.mu.RUnlock()

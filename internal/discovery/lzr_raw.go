@@ -3,6 +3,7 @@ package discovery
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"syscall"
 	"time"
@@ -11,7 +12,6 @@ import (
 	"github.com/cyberspace-scanner/cyberspace-scanner/pkg/metrics"
 	"github.com/cyberspace-scanner/cyberspace-scanner/pkg/netengine"
 	"github.com/cyberspace-scanner/cyberspace-scanner/pkg/schema"
-	"github.com/cyberspace-scanner/cyberspace-scanner/pkg/transport"
 )
 
 // executeRawLZR executes a high-speed USENIX Security '21 userspace stateless TCP LZR scan over AF_PACKET:
@@ -44,9 +44,11 @@ func (w *Worker) executeRawLZR(ctx context.Context, task *schema.ScanTask, ips *
 
 	var seenMu sync.Mutex
 	seen := make(map[uint64]struct{}, 1024)
+	const maxSeenCap = 2000000
 
 	sm := netengine.NewLZRStateMachine(tpl, cookies, w.cfg.ConnectTimeout, eng.Send, func(res netengine.LZRResult) {
-		if res.MiddleboxFiltered {
+		// LZ-03: Only drop silent/empty middlebox RSTs; always preserve observations that already yielded banner evidence.
+		if res.MiddleboxFiltered && len(res.InitialBanner) == 0 {
 			return
 		}
 		dedupKey := (uint64(res.DstIP) << 16) | uint64(res.DstPort)
@@ -55,7 +57,9 @@ func (w *Worker) executeRawLZR(ctx context.Context, task *schema.ScanTask, ips *
 			seenMu.Unlock()
 			return
 		}
-		seen[dedupKey] = struct{}{}
+		if len(seen) < maxSeenCap {
+			seen[dedupKey] = struct{}{}
+		}
 		seenMu.Unlock()
 
 		ipStr := netengine.Uint32ToIPv4(res.DstIP).String()
@@ -65,7 +69,7 @@ func (w *Worker) executeRawLZR(ctx context.Context, task *schema.ScanTask, ips *
 		}
 		hint := lzr.ClassifyBanner(res.InitialBanner)
 		metrics.Default.DiscoveryHits.Add(1)
-		_ = w.bus.Publish(ctx, transport.TopicScanDiscovered, &schema.DiscoveryHit{
+		w.publishHit(ctx, &schema.DiscoveryHit{
 			TaskID:        task.TaskID,
 			IP:            ipStr,
 			Port:          res.DstPort,
@@ -115,12 +119,11 @@ func (w *Worker) executeRawLZR(ctx context.Context, task *schema.ScanTask, ips *
 	}()
 
 	totalSpace := ips.Total() * uint64(len(task.Ports))
-	br := netengine.NewBlackRock(totalSpace, w.cfg.Seed^uint64(task.ShardID), 4)
+	// All distributed shards MUST share the same BlackRock seed so ShardBounds partitions one
+	// global permutation with zero overlaps and zero omissions.
+	br := netengine.NewBlackRock(totalSpace, w.cfg.Seed, 4)
+	start, end := netengine.ShardBounds(totalSpace, task.ShardID, task.ShardTotal)
 	limiter := netengine.NewAdaptiveLimiter(task.RatePPS, task.Profile == schema.ProfileIntranet)
-	shardTotal := task.ShardTotal
-	if shardTotal == 0 {
-		shardTotal = 1
-	}
 	numPorts := uint64(len(task.Ports))
 	passes := w.cfg.Retries
 	if passes < 1 {
@@ -131,28 +134,48 @@ func (w *Worker) executeRawLZR(ctx context.Context, task *schema.ScanTask, ips *
 	txSlab := make([]byte, maxBatch*frameSize)
 	txFrames := make([][]byte, 0, maxBatch)
 
-	flushBatch := func() {
+	flushBatch := func() error {
 		if len(txFrames) == 0 {
-			return
+			return nil
 		}
 		remaining := txFrames
-		for attempt := 0; attempt < 3 && len(remaining) > 0; attempt++ {
+		var lastErr error
+		for attempt := 0; attempt < 6 && len(remaining) > 0; attempt++ {
 			sent, serr := eng.SendBatch(remaining)
 			if sent > 0 {
 				metrics.Default.DiscoverySent.Add(uint64(sent))
 				remaining = remaining[sent:]
 			}
-			if serr == nil || len(remaining) == 0 {
+			if len(remaining) == 0 {
+				lastErr = nil
 				break
 			}
+			// Linux sendmmsg may send 0 < sent < len(remaining) with errno==0 on partial TX ring;
+			// continue transmitting the unsent tail instead of dropping it.
+			if serr == nil {
+				if sent == 0 {
+					lastErr = fmt.Errorf("raw LZR SendBatch stalled with %d unsent frames", len(remaining))
+					break
+				}
+				continue
+			}
+			lastErr = serr
 			limiter.ReportCongestion()
 			time.Sleep(2 * time.Millisecond)
 		}
 		txFrames = txFrames[:0]
+		if len(remaining) > 0 {
+			if lastErr == nil {
+				lastErr = fmt.Errorf("raw LZR SendBatch exhausted retries with %d unsent frames", len(remaining))
+			}
+			return lastErr
+		}
+		return nil
 	}
 
-	for pass := 0; pass < passes; pass++ {
-		for idx := task.ShardID; idx < totalSpace; idx += shardTotal {
+	var sendErr error
+	for pass := 0; pass < passes && sendErr == nil; pass++ {
+		for idx := start; idx < end; idx++ {
 			if ctx.Err() != nil {
 				break
 			}
@@ -174,13 +197,21 @@ func (w *Worker) executeRawLZR(ctx context.Context, task *schema.ScanTask, ips *
 				txFrames = append(txFrames, frame[:n])
 			}
 			if len(txFrames) >= maxBatch {
-				flushBatch()
+				if err := flushBatch(); err != nil {
+					sendErr = err
+					break
+				}
 			}
 		}
-		flushBatch()
+		if sendErr == nil {
+			if err := flushBatch(); err != nil {
+				sendErr = err
+			}
+		}
 	}
 
 	// Drain in-flight LZR handshakes & timeout sweeps before stopping RX.
+	// Always wait for rxWG before closing the fd so syscall.Close never races an in-flight recvmmsg.
 	waitDur := w.cfg.RawWaitAfter
 	if waitDur < w.cfg.ConnectTimeout+300*time.Millisecond {
 		waitDur = w.cfg.ConnectTimeout + 300*time.Millisecond
@@ -193,7 +224,10 @@ func (w *Worker) executeRawLZR(ctx context.Context, task *schema.ScanTask, ips *
 	timer.Stop()
 	sm.SweepTimeouts(time.Now().Add(w.cfg.ConnectTimeout * 2))
 	rxCancel()
-	_ = eng.Close()
 	rxWG.Wait()
+	_ = eng.Close()
+	if sendErr != nil {
+		return sendErr
+	}
 	return ctx.Err()
 }

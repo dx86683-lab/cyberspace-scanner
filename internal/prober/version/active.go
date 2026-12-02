@@ -75,7 +75,13 @@ func (e *ActiveExtractor) Enrich(ctx context.Context, rec *schema.AssetRecord) {
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true, ServerName: host}, //nolint:gosec
 	}
 	defer tr.CloseIdleConnections()
-	client := &http.Client{Transport: tr, Timeout: e.timeout}
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   e.timeout,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 
 	for i := range rec.Fingerprints {
 		if rec.Fingerprints[i].Version != "" {

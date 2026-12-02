@@ -2,14 +2,17 @@ package dsl
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"regexp/syntax"
-	"strconv"
+	"sort"
 	"strings"
 	"sync"
 	"unicode"
@@ -18,22 +21,23 @@ import (
 	"github.com/cyberspace-scanner/cyberspace-scanner/pkg/cpe"
 	"github.com/cyberspace-scanner/cyberspace-scanner/pkg/query"
 	"github.com/cyberspace-scanner/cyberspace-scanner/pkg/schema"
+	"gopkg.in/yaml.v3"
 )
 
 // Matcher defines a single field condition inside a CFS v1.1 cross-field fingerprint rule.
 type Matcher struct {
-	Field         string   `json:"field"`
-	Contains      []string `json:"contains,omitempty"`
-	NotContains   []string `json:"not_contains,omitempty"`
-	Equals        []string `json:"equals,omitempty"`         // Exact full-field equality (==)
-	Prefix        []string `json:"prefix,omitempty"`         // Suricata startswith
-	Suffix        []string `json:"suffix,omitempty"`         // Suricata endswith
-	Hex           []string `json:"hex,omitempty"`            // YARA/Nuclei binary hex pattern (e.g. "4d 5a 90 00")
-	Regex         string   `json:"regex,omitempty"`          // Go RE2 linear-time regex
-	FastPattern   string   `json:"fast_pattern,omitempty"`   // Suricata explicit MPM anchor override
-	CaseSensitive bool     `json:"case_sensitive,omitempty"` // Disable ASCII case-folding when true
-	Negate        bool     `json:"negate,omitempty"`         // Coraza/Sigma-style matcher negation
-	StatusCode    int      `json:"status_code,omitempty"`
+	Field         string   `json:"field" yaml:"field"`
+	Contains      []string `json:"contains,omitempty" yaml:"contains,omitempty"`
+	NotContains   []string `json:"not_contains,omitempty" yaml:"not_contains,omitempty"`
+	Equals        []string `json:"equals,omitempty" yaml:"equals,omitempty"`                   // Exact full-field equality (==)
+	Prefix        []string `json:"prefix,omitempty" yaml:"prefix,omitempty"`                   // Suricata startswith
+	Suffix        []string `json:"suffix,omitempty" yaml:"suffix,omitempty"`                   // Suricata endswith
+	Hex           []string `json:"hex,omitempty" yaml:"hex,omitempty"`                         // YARA/Nuclei binary hex pattern (e.g. "4d 5a 90 00")
+	Regex         string   `json:"regex,omitempty" yaml:"regex,omitempty"`                     // Go RE2 linear-time regex
+	FastPattern   string   `json:"fast_pattern,omitempty" yaml:"fast_pattern,omitempty"`       // Suricata explicit MPM anchor override
+	CaseSensitive bool     `json:"case_sensitive,omitempty" yaml:"case_sensitive,omitempty"`   // Disable ASCII case-folding when true
+	Negate        bool     `json:"negate,omitempty" yaml:"negate,omitempty"`                   // Coraza/Sigma-style matcher negation
+	StatusCode    int      `json:"status_code,omitempty" yaml:"status_code,omitempty"`
 }
 
 type compiledMatcher struct {
@@ -54,24 +58,141 @@ type compiledMatcher struct {
 
 // Rule defines a CFS v1.1 declarative fingerprint and version extraction template.
 type Rule struct {
-	ID           string    `json:"id"`
-	Product      string    `json:"product"`
-	Vendor       string    `json:"vendor,omitempty"`
-	Category     string    `json:"category"`
-	Protocol     string    `json:"protocol"`
-	CPE          string    `json:"cpe,omitempty"`
-	Confidence   int       `json:"confidence,omitempty"`
-	Implies      []string  `json:"implies,omitempty"`
-	Excludes     []string  `json:"excludes,omitempty"` // Wappalyzer-style mutual exclusion disambiguation
-	Field        string    `json:"field,omitempty"`
-	Contains     []string  `json:"contains,omitempty"`
-	NotContains  []string  `json:"not_contains,omitempty"`
-	Regex        string    `json:"regex,omitempty"`
-	VersionRegex string    `json:"version_regex,omitempty"`
-	Condition    string    `json:"condition,omitempty"` // "and" (default) | "or"
-	Matchers     []Matcher `json:"matchers,omitempty"`  // CFS v1.1 cross-field matchers
-	Expr         string    `json:"expr,omitempty"`      // Optional boolean expression AST (CFS v1.1)
-	Tags         []string  `json:"tags,omitempty"`
+	ID           string    `json:"id" yaml:"id"`
+	Product      string    `json:"product" yaml:"product"`
+	Vendor       string    `json:"vendor,omitempty" yaml:"vendor,omitempty"`
+	Category     string    `json:"category" yaml:"category"`
+	Protocol     string    `json:"protocol" yaml:"protocol"`
+	CPE          string    `json:"cpe,omitempty" yaml:"cpe,omitempty"`
+	Confidence   int       `json:"confidence,omitempty" yaml:"confidence,omitempty"`
+	Implies      []string  `json:"implies,omitempty" yaml:"implies,omitempty"`
+	Excludes     []string  `json:"excludes,omitempty" yaml:"excludes,omitempty"` // Wappalyzer-style mutual exclusion disambiguation
+	Field        string    `json:"field,omitempty" yaml:"field,omitempty"`
+	Contains     []string  `json:"contains,omitempty" yaml:"contains,omitempty"`
+	NotContains  []string  `json:"not_contains,omitempty" yaml:"not_contains,omitempty"`
+	Regex        string    `json:"regex,omitempty" yaml:"regex,omitempty"`
+	VersionRegex string    `json:"version_regex,omitempty" yaml:"version_regex,omitempty"`
+	Condition    string    `json:"condition,omitempty" yaml:"condition,omitempty"` // "and" (default) | "or"
+	Matchers     []Matcher `json:"matchers,omitempty" yaml:"matchers,omitempty"`   // CFS v1.1 cross-field matchers
+	Expr         string    `json:"expr,omitempty" yaml:"expr,omitempty"`           // Optional boolean expression AST (CFS v1.1)
+	Tags         []string  `json:"tags,omitempty" yaml:"tags,omitempty"`
+	EvidenceTier string    `json:"evidence_tier,omitempty" yaml:"evidence_tier,omitempty"` // "docker-verified" | "repo-static" | "llm-candidate" | "curated"
+	Provenance   string    `json:"provenance,omitempty" yaml:"provenance,omitempty"`       // e.g. "github:org/repo", "docker:img", "llm:openai/model"
+}
+
+type yamlStringList []string
+
+func (l *yamlStringList) UnmarshalYAML(value *yaml.Node) error {
+	switch value.Kind {
+	case yaml.ScalarNode:
+		if value.Tag == "!!null" {
+			*l = nil
+			return nil
+		}
+		var s string
+		if err := value.Decode(&s); err != nil {
+			return err
+		}
+		if s != "" {
+			*l = []string{s}
+		}
+		return nil
+	case yaml.SequenceNode:
+		var seq []string
+		if err := value.Decode(&seq); err != nil {
+			return err
+		}
+		*l = seq
+		return nil
+	default:
+		return fmt.Errorf("yaml: expected string or sequence at line %d", value.Line)
+	}
+}
+
+func (m *Matcher) UnmarshalYAML(value *yaml.Node) error {
+	var raw struct {
+		Field         string         `yaml:"field"`
+		Contains      yamlStringList `yaml:"contains"`
+		NotContains   yamlStringList `yaml:"not_contains"`
+		Equals        yamlStringList `yaml:"equals"`
+		Prefix        yamlStringList `yaml:"prefix"`
+		Suffix        yamlStringList `yaml:"suffix"`
+		Hex           yamlStringList `yaml:"hex"`
+		Regex         string         `yaml:"regex"`
+		FastPattern   string         `yaml:"fast_pattern"`
+		CaseSensitive bool           `yaml:"case_sensitive"`
+		Negate        bool           `yaml:"negate"`
+		StatusCode    int            `yaml:"status_code"`
+	}
+	if err := value.Decode(&raw); err != nil {
+		return err
+	}
+	*m = Matcher{
+		Field:         raw.Field,
+		Contains:      []string(raw.Contains),
+		NotContains:   []string(raw.NotContains),
+		Equals:        []string(raw.Equals),
+		Prefix:        []string(raw.Prefix),
+		Suffix:        []string(raw.Suffix),
+		Hex:           []string(raw.Hex),
+		Regex:         raw.Regex,
+		FastPattern:   raw.FastPattern,
+		CaseSensitive: raw.CaseSensitive,
+		Negate:        raw.Negate,
+		StatusCode:    raw.StatusCode,
+	}
+	return nil
+}
+
+func (r *Rule) UnmarshalYAML(value *yaml.Node) error {
+	var raw struct {
+		ID           string         `yaml:"id"`
+		Product      string         `yaml:"product"`
+		Vendor       string         `yaml:"vendor"`
+		Category     string         `yaml:"category"`
+		Protocol     string         `yaml:"protocol"`
+		CPE          string         `yaml:"cpe"`
+		Confidence   int            `yaml:"confidence"`
+		Implies      yamlStringList `yaml:"implies"`
+		Excludes     yamlStringList `yaml:"excludes"`
+		Field        string         `yaml:"field"`
+		Contains     yamlStringList `yaml:"contains"`
+		NotContains  yamlStringList `yaml:"not_contains"`
+		Regex        string         `yaml:"regex"`
+		VersionRegex string         `yaml:"version_regex"`
+		Condition    string         `yaml:"condition"`
+		Matchers     []Matcher      `yaml:"matchers"`
+		Expr         string         `yaml:"expr"`
+		Tags         yamlStringList `yaml:"tags"`
+		EvidenceTier string         `yaml:"evidence_tier"`
+		Provenance   string         `yaml:"provenance"`
+	}
+	if err := value.Decode(&raw); err != nil {
+		return err
+	}
+	*r = Rule{
+		ID:           raw.ID,
+		Product:      raw.Product,
+		Vendor:       raw.Vendor,
+		Category:     raw.Category,
+		Protocol:     raw.Protocol,
+		CPE:          raw.CPE,
+		Confidence:   raw.Confidence,
+		Implies:      []string(raw.Implies),
+		Excludes:     []string(raw.Excludes),
+		Field:        raw.Field,
+		Contains:     []string(raw.Contains),
+		NotContains:  []string(raw.NotContains),
+		Regex:        raw.Regex,
+		VersionRegex: raw.VersionRegex,
+		Condition:    raw.Condition,
+		Matchers:     raw.Matchers,
+		Expr:         raw.Expr,
+		Tags:         []string(raw.Tags),
+		EvidenceTier: raw.EvidenceTier,
+		Provenance:   raw.Provenance,
+	}
+	return nil
 }
 
 type compiledRule struct {
@@ -88,6 +209,8 @@ type matchScratch struct {
 	visited []uint32
 	gen     uint32
 	hdrBuf  []byte
+	certBuf []byte
+	anyBuf  []byte
 }
 
 // Engine executes CFS v1.0 rules using Suricata-style sticky-buffer flat DFAs,
@@ -156,29 +279,36 @@ func NewEngine(rules []Rule) (*Engine, error) {
 			continue
 		}
 		if exprStr := strings.TrimSpace(r.Expr); exprStr != "" {
-			if ast, err := query.Parse(exprStr); err == nil {
-				parsedExprs[i] = ast
-				for _, pred := range query.ExtractAllPositivePreds(ast) {
-					if safe := asciiSafeAnchor(pred.Value); safe != "" {
-						freq[safe]++
-					}
+			ast, err := query.Parse(exprStr)
+			if err != nil {
+				return nil, fmt.Errorf("rule %q invalid expr %q: %w", r.ID, exprStr, err)
+			}
+			// DS-03: Reject unknown named fields in Rule.Expr at compile time so expressions never
+			// silently match unrelated banner content.
+			if err := query.ValidateFields(ast); err != nil {
+				return nil, fmt.Errorf("rule %q invalid expr %q: %w", r.ID, exprStr, err)
+			}
+			parsedExprs[i] = ast
+			for _, pred := range query.ExtractAllPositivePreds(ast) {
+				if safe := toLowerSafeAnchor(pred.Value); safe != "" {
+					freq[safe]++
 				}
 			}
 			continue
 		}
 		for _, c := range r.Contains {
-			if safe := asciiSafeAnchor(c); safe != "" {
-				freq[safe]++
+			if folded := asciiFoldString(c); folded != "" {
+				freq[folded]++
 			}
 		}
 		for _, m := range r.Matchers {
 			for _, c := range m.Contains {
-				if safe := asciiSafeAnchor(c); safe != "" {
-					freq[safe]++
+				if folded := asciiFoldString(c); folded != "" {
+					freq[folded]++
 				}
 			}
 			for _, eq := range m.Equals {
-				if safe := asciiSafeAnchor(eq); safe != "" {
+				if safe := simpleFoldSafeAnchor(eq); safe != "" {
 					freq[safe]++
 				}
 			}
@@ -186,7 +316,7 @@ func NewEngine(rules []Rule) (*Engine, error) {
 	}
 
 	exprScorer := func(field, val string) int {
-		safe := asciiSafeAnchor(val)
+		safe := toLowerSafeAnchor(val)
 		if safe == "" {
 			return -1 << 29
 		}
@@ -203,9 +333,11 @@ func NewEngine(rules []Rule) (*Engine, error) {
 			orLogic: strings.EqualFold(r.Condition, "or"),
 		}
 		if r.VersionRegex != "" {
-			if vre, err := regexp.Compile(r.VersionRegex); err == nil {
-				cr.versionRe = vre
+			vre, err := regexp.Compile(r.VersionRegex)
+			if err != nil {
+				return nil, fmt.Errorf("rule %q invalid version_regex %q: %w", r.ID, r.VersionRegex, err)
 			}
+			cr.versionRe = vre
 		}
 
 		ruleIdx := len(eng.rules)
@@ -214,23 +346,17 @@ func NewEngine(rules []Rule) (*Engine, error) {
 		// Fast path for CFS boolean expression rules (Rule.Expr) with unified DF-rarity & field scoring.
 		if strings.TrimSpace(r.Expr) != "" {
 			ast := parsedExprs[i]
-			if ast == nil {
-				continue
-			}
 			cr.astExpr = ast
 			if anchors, ok := query.ExtractAnchorGroupsWithScorer(ast, exprScorer); ok && len(anchors) > 0 {
 				allSafe := true
 				safeAnchors := make([]query.PositivePred, 0, len(anchors))
 				for _, anc := range anchors {
-					fld := anc.Field
-					if fld == "header" {
-						fld = "headers"
-					}
+					fld := normalizeFieldName(anc.Field)
 					if isExactHashField(fld) {
 						safeAnchors = append(safeAnchors, query.PositivePred{Field: fld, Value: strings.ToLower(anc.Value)})
 						continue
 					}
-					safe := asciiSafeAnchor(anc.Value)
+					safe := toLowerSafeAnchor(anc.Value)
 					if safe == "" {
 						allSafe = false
 						break
@@ -248,6 +374,7 @@ func NewEngine(rules []Rule) (*Engine, error) {
 			if !anchored {
 				eng.unanchored = append(eng.unanchored, ruleIdx)
 			}
+			eng.indexRuleCPEAndName(r, ruleIdx)
 			continue
 		}
 
@@ -261,6 +388,12 @@ func NewEngine(rules []Rule) (*Engine, error) {
 			}}
 		}
 		for _, m := range rawMatchers {
+			// DS-01 / DS-03: Validate and canonicalize matcher field names at compile time so
+			// unknown fields never silently fall back to "any" / banner matching.
+			if !isKnownMatcherField(m.Field) {
+				return nil, fmt.Errorf("dsl: rule %q unknown matcher field %q", r.ID, m.Field)
+			}
+			m.Field = normalizeFieldName(m.Field)
 			cm := compiledMatcher{m: m}
 			for _, c := range m.Contains {
 				if c != "" {
@@ -318,32 +451,66 @@ func NewEngine(rules []Rule) (*Engine, error) {
 		// Suricata-style anchor selection across all compiled matchers:
 		// - For OR rules, EVERY matcher must be anchorable; if any branch cannot be anchored, fall back to unanchored without dropping matchers.
 		// - For AND rules, pick the single rarest anchorable matcher (and register all OR-alternatives inside Equals/Prefix/Suffix/exact-hash).
-		fieldName := func(f string) string { return strings.ToLower(strings.TrimSpace(f)) }
 		matcherAnchors := func(cm *compiledMatcher) ([]string, bool) {
 			if cm.m.Negate {
 				return nil, false
 			}
-			fld := fieldName(cm.m.Field)
-			if fp := strings.TrimSpace(cm.m.FastPattern); fp != "" {
-				return []string{asciiFoldString(fp)}, true
+			fld := normalizeFieldName(cm.m.Field)
+			if fp := strings.TrimSpace(cm.m.FastPattern); fp != "" && !isExactHashField(fld) {
+				// Only accept FastPattern as an Aho-Corasick pre-filter when it is fold-safe for the
+				// guaranteeing predicate and mathematically guaranteed to appear in every matching input.
+				var safeAnchor string
+				if cm.m.Regex != "" {
+					if !cm.m.CaseSensitive || regexUsesFoldCase(cm.m.Regex) {
+						safeAnchor = regexFoldSafeAnchor(fp)
+					} else if s, _ := regexLiteralSafeAnchor(fp, false); s != "" {
+						safeAnchor = s
+					}
+				} else if cm.m.CaseSensitive {
+					safeAnchor = asciiFoldString(fp)
+				} else {
+					foldedFP := asciiFoldString(fp)
+					// Contains/Hex use pure ASCII folding (containsFoldASCII), matching the DFA 1:1.
+					guaranteedByASCII := false
+					for _, c := range cm.rawContains {
+						if strings.Contains(asciiFoldString(c), foldedFP) {
+							guaranteedByASCII = true
+							break
+						}
+					}
+					if !guaranteedByASCII {
+						for _, h := range cm.hexBytes {
+							if strings.Contains(asciiFoldString(h), foldedFP) {
+								guaranteedByASCII = true
+								break
+							}
+						}
+					}
+					if guaranteedByASCII {
+						safeAnchor = foldedFP
+					} else {
+						safeAnchor = simpleFoldSafeAnchor(fp)
+					}
+				}
+				if safeAnchor != "" && matcherGuaranteesAnchor(cm, safeAnchor) {
+					return []string{safeAnchor}, true
+				}
+				// Fall through to safe anchor extraction / unanchored evaluation.
 			}
-			// Exact hash fields require registering every value in the slice.
+			// Exact hash fields only route Equals into Phase-0 exact-equality maps;
+			// partial substring Contains falls back cleanly so substring hash rules are never missed.
 			if isExactHashField(fld) {
-				var vals []string
-				vals = append(vals, cm.lowerEquals...)
-				vals = append(vals, cm.lowerContains...)
-				if len(vals) > 0 {
-					return vals, true
+				if len(cm.lowerEquals) > 0 {
+					return cm.lowerEquals, true
 				}
 				return nil, false
 			}
 			// Contains and Hex are logical AND within a matcher -> pick the single rarest literal.
+			// evalMatcher evaluates Contains with pure-ASCII containsFoldASCII, matching the DFA 1:1.
 			var andCandidates []string
 			for _, c := range cm.rawContains {
-				if cm.m.CaseSensitive {
-					andCandidates = append(andCandidates, asciiFoldString(c))
-				} else if safe := asciiSafeAnchor(c); safe != "" {
-					andCandidates = append(andCandidates, safe)
+				if folded := asciiFoldString(c); folded != "" {
+					andCandidates = append(andCandidates, folded)
 				}
 			}
 			andCandidates = append(andCandidates, cm.hexBytes...)
@@ -381,7 +548,7 @@ func NewEngine(rules []Rule) (*Engine, error) {
 					allAnchored = false
 					break
 				}
-				pending = append(pending, pendingAnchor{fld: fieldName(cr.matchers[i].m.Field), lits: lits})
+				pending = append(pending, pendingAnchor{fld: normalizeFieldName(cr.matchers[i].m.Field), lits: lits})
 			}
 			if allAnchored {
 				for _, pa := range pending {
@@ -400,7 +567,7 @@ func NewEngine(rules []Rule) (*Engine, error) {
 				if !ok {
 					continue
 				}
-				fld := fieldName(cr.matchers[i].m.Field)
+				fld := normalizeFieldName(cr.matchers[i].m.Field)
 				sc := scoreFieldAnchor(fld, lits[0], freq[lits[0]]) - (len(lits)-1)*45
 				if sc > bestScore {
 					bestScore = sc
@@ -420,20 +587,7 @@ func NewEngine(rules []Rule) (*Engine, error) {
 		if !anchored {
 			eng.unanchored = append(eng.unanchored, ruleIdx)
 		}
-		if r.CPE != "" {
-			if rw, perr := cpe.Parse(strings.ReplaceAll(r.CPE, "${version}", "*")); perr == nil && rw.Product != "" && rw.Product != "*" {
-				kExact := rw.Part + ":" + rw.Vendor + ":" + rw.Product
-				eng.cpeVPIndex[kExact] = append(eng.cpeVPIndex[kExact], ruleIdx)
-				kAnyPart := "*:" + rw.Vendor + ":" + rw.Product
-				eng.cpeVPIndex[kAnyPart] = append(eng.cpeVPIndex[kAnyPart], ruleIdx)
-			}
-		}
-		if lp := strings.ToLower(strings.TrimSpace(r.Product)); lp != "" {
-			eng.prodNameIndex[lp] = append(eng.prodNameIndex[lp], ruleIdx)
-			if norm := strings.ReplaceAll(strings.ReplaceAll(lp, "-", " "), "_", " "); norm != lp {
-				eng.prodNameIndex[norm] = append(eng.prodNameIndex[norm], ruleIdx)
-			}
-		}
+		eng.indexRuleCPEAndName(r, ruleIdx)
 	}
 
 	// Build all sticky-buffer flat DFAs.
@@ -456,6 +610,23 @@ func NewEngine(rules []Rule) (*Engine, error) {
 		},
 	}
 	return eng, nil
+}
+
+func (e *Engine) indexRuleCPEAndName(r Rule, ruleIdx int) {
+	if r.CPE != "" {
+		if rw, perr := cpe.Parse(strings.ReplaceAll(r.CPE, "${version}", "*")); perr == nil && rw.Product != "" && rw.Product != "*" {
+			kExact := rw.Part + ":" + rw.Vendor + ":" + rw.Product
+			e.cpeVPIndex[kExact] = append(e.cpeVPIndex[kExact], ruleIdx)
+			kAnyPart := "*:" + rw.Vendor + ":" + rw.Product
+			e.cpeVPIndex[kAnyPart] = append(e.cpeVPIndex[kAnyPart], ruleIdx)
+		}
+	}
+	if lp := strings.ToLower(strings.TrimSpace(r.Product)); lp != "" {
+		e.prodNameIndex[lp] = append(e.prodNameIndex[lp], ruleIdx)
+		if norm := strings.ReplaceAll(strings.ReplaceAll(lp, "-", " "), "_", " "); norm != lp {
+			e.prodNameIndex[norm] = append(e.prodNameIndex[norm], ruleIdx)
+		}
+	}
 }
 
 func asciiFoldString(s string) string {
@@ -518,29 +689,26 @@ func scoreFieldAnchor(field, lit string, df int) int {
 	return sc
 }
 
-// asciiSafeAnchor ensures Unicode vs ASCII case-folding consistency between Rule.Expr/Matchers
-// and the ASCII-folding AhoCorasick DFA. If s contains a non-ASCII cased rune (e.g. 'É', 'Ж'),
-// we extract the longest contiguous substring free of non-ASCII cased runes (100% sound because
-// CJK/UTF-8 uncased runes have identical byte representation in both cases). Returns "" if none >= 2B.
-func asciiSafeAnchor(s string) string {
+// extractSafeAnchorSegment extracts the longest contiguous UTF-8 byte segment of s whose runes
+// all pass unsafeFn == false, returning the ASCII-folded anchor (or "" if < 2 bytes when split).
+func extractSafeAnchorSegment(s string, unsafeFn func(rune) bool) string {
 	if s == "" {
 		return ""
 	}
-	hasNonASCIICased := false
+	hasUnsafe := false
 	for _, r := range s {
-		if r >= utf8.RuneSelf && unicode.ToLower(r) != unicode.ToUpper(r) {
-			hasNonASCIICased = true
+		if unsafeFn(r) {
+			hasUnsafe = true
 			break
 		}
 	}
-	if !hasNonASCIICased {
+	if !hasUnsafe {
 		return asciiFoldString(s)
 	}
-	// Extract longest safe contiguous UTF-8 byte segment without non-ASCII cased runes.
 	best := ""
 	segStart := 0
 	for i, r := range s {
-		if r >= utf8.RuneSelf && unicode.ToLower(r) != unicode.ToUpper(r) {
+		if unsafeFn(r) {
 			if i-segStart > len(best) {
 				best = s[segStart:i]
 			}
@@ -556,13 +724,25 @@ func asciiSafeAnchor(s string) string {
 	return asciiFoldString(best)
 }
 
+// simpleFoldSafeAnchor guards Equals/Prefix/Suffix/RE2 (unicode.SimpleFold / strings.EqualFold)
+// against non-ASCII SimpleFold partners ('s'/'S' <-> 'ſ', 'k'/'K' <-> 'K', non-ASCII cased runes).
+// ASCII 'i'/'I' has no non-ASCII SimpleFold partner and remains intact.
+func simpleFoldSafeAnchor(s string) string {
+	return extractSafeAnchorSegment(s, hasSimpleFoldNonASCIIPartner)
+}
+
+// toLowerSafeAnchor guards Rule.Expr (pkg/query strings.ToLower), where U+0130 ('İ') also lowers to 'i'.
+func toLowerSafeAnchor(s string) string {
+	return extractSafeAnchorSegment(s, hasToLowerNonASCIIPartner)
+}
+
 func safeAnchorSlice(raws []string, caseSensitive bool) ([]string, bool) {
 	out := make([]string, 0, len(raws))
 	for _, r := range raws {
 		if caseSensitive {
 			out = append(out, asciiFoldString(r))
 		} else {
-			safe := asciiSafeAnchor(r)
+			safe := simpleFoldSafeAnchor(r)
 			if safe == "" {
 				return nil, false
 			}
@@ -570,6 +750,93 @@ func safeAnchorSlice(raws []string, caseSensitive bool) ([]string, bool) {
 		}
 	}
 	return out, len(out) > 0
+}
+
+// hasSimpleFoldNonASCIIPartner reports whether unicode.SimpleFold / RE2 FoldCase can map any
+// non-ASCII rune onto r ('s'/'S' <-> 'ſ', 'k'/'K' <-> 'K', or non-ASCII cased runes).
+func hasSimpleFoldNonASCIIPartner(r rune) bool {
+	if r == utf8.RuneError {
+		return true
+	}
+	if r >= utf8.RuneSelf {
+		return unicode.ToLower(r) != unicode.ToUpper(r) || unicode.SimpleFold(r) != r
+	}
+	for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+		if f >= utf8.RuneSelf {
+			return true
+		}
+	}
+	return false
+}
+
+// hasToLowerNonASCIIPartner additionally treats 'i'/'I' as unsafe for strings.ToLower ('İ' -> 'i').
+func hasToLowerNonASCIIPartner(r rune) bool {
+	if r == 'i' || r == 'I' {
+		return true
+	}
+	return hasSimpleFoldNonASCIIPartner(r)
+}
+
+// regexLiteralSafeAnchor extracts the longest contiguous byte-safe anchor from a RE2 literal.
+// Go RE2 decodes any invalid UTF-8 input byte as utf8.RuneError (U+FFFD), so U+FFFD must never
+// appear in an Aho-Corasick byte anchor. When foldCase is true, runes with non-ASCII SimpleFold
+// partners are also excluded.
+func regexLiteralSafeAnchor(s string, foldCase bool) (string, bool) {
+	if s == "" {
+		return "", true
+	}
+	best := ""
+	segStart := 0
+	fullSafe := true
+	for i, r := range s {
+		unsafe := r == utf8.RuneError || (foldCase && hasSimpleFoldNonASCIIPartner(r))
+		if unsafe {
+			fullSafe = false
+			if i-segStart > len(best) {
+				best = s[segStart:i]
+			}
+			segStart = i + utf8.RuneLen(r)
+		}
+	}
+	if len(s)-segStart > len(best) {
+		best = s[segStart:]
+	}
+	if len(best) < 3 {
+		return "", fullSafe
+	}
+	return asciiFoldString(best), fullSafe
+}
+
+// regexFoldSafeAnchor returns the longest contiguous substring of s whose case-insensitive
+// RE2 matches are guaranteed to be pure ASCII-foldable (DS-10).
+func regexFoldSafeAnchor(s string) string {
+	best, _ := regexLiteralSafeAnchor(s, true)
+	return best
+}
+
+// regexUsesFoldCase reports whether any node in pattern's parsed RE2 AST enables case folding
+// (e.g. top-level (?i) or scoped (?i:...)), even when the enclosing matcher sets CaseSensitive=true.
+func regexUsesFoldCase(pattern string) bool {
+	re, err := syntax.Parse(pattern, syntax.Perl)
+	if err != nil {
+		return true
+	}
+	var walk func(n *syntax.Regexp) bool
+	walk = func(n *syntax.Regexp) bool {
+		if n == nil {
+			return false
+		}
+		if n.Flags&syntax.FoldCase != 0 {
+			return true
+		}
+		for _, sub := range n.Sub {
+			if walk(sub) {
+				return true
+			}
+		}
+		return false
+	}
+	return walk(re)
 }
 
 // extractRegexRequiredLiteral parses a Go RE2 regex AST via stdlib regexp/syntax and returns
@@ -589,17 +856,13 @@ func extractRegexRequiredLiteral(pattern string) string {
 		switch n.Op {
 		case syntax.OpLiteral:
 			s := string(n.Rune)
-			var cand string
-			if (n.Flags & syntax.FoldCase) != 0 {
-				cand = asciiSafeAnchor(s)
-			} else {
-				cand = asciiFoldString(s)
-			}
+			cand, _ := regexLiteralSafeAnchor(s, (n.Flags&syntax.FoldCase) != 0)
 			if len(cand) >= 3 && len(cand) > len(best) {
 				best = cand
 			}
 		case syntax.OpConcat:
-			// Merge adjacent OpLiteral nodes so e.g. `Apache/` is captured intact.
+			// Merge adjacent OpLiteral nodes so e.g. `Apache/` is captured intact,
+			// splitting at any U+FFFD or non-ASCII fold boundary (DS-01 / DS-10).
 			var cur strings.Builder
 			flush := func() {
 				if cur.Len() >= 3 && cur.Len() > len(best) {
@@ -610,16 +873,19 @@ func extractRegexRequiredLiteral(pattern string) string {
 			for _, sub := range n.Sub {
 				if sub.Op == syntax.OpLiteral {
 					s := string(sub.Rune)
-					if (sub.Flags & syntax.FoldCase) != 0 {
-						if safe := asciiSafeAnchor(s); len(safe) == len(s) {
-							cur.WriteString(safe)
-							continue
-						}
-						flush()
-						walk(sub)
+					fold := (sub.Flags & syntax.FoldCase) != 0
+					if _, fullSafe := regexLiteralSafeAnchor(s, fold); fullSafe {
+						cur.WriteString(asciiFoldString(s))
 						continue
 					}
-					cur.WriteString(asciiFoldString(s))
+					// Split piece-by-piece around unsafe runes so prefix/suffix runs still concatenate safely.
+					for _, r := range s {
+						if r == utf8.RuneError || (fold && hasSimpleFoldNonASCIIPartner(r)) {
+							flush()
+							continue
+						}
+						cur.WriteString(asciiFoldString(string(r)))
+					}
 				} else {
 					flush()
 					walk(sub)
@@ -640,20 +906,139 @@ func extractRegexRequiredLiteral(pattern string) string {
 	return best
 }
 
+// matcherGuaranteesAnchor returns true iff at least one positive predicate on cm mathematically
+// guarantees that foldedAnchor appears in asciiFoldString(input) for every matching input (DS-01 / DS-10).
+func matcherGuaranteesAnchor(cm *compiledMatcher, foldedAnchor string) bool {
+	if foldedAnchor == "" {
+		return false
+	}
+	for _, c := range cm.rawContains {
+		if strings.Contains(asciiFoldString(c), foldedAnchor) {
+			return true
+		}
+	}
+	for _, h := range cm.hexBytes {
+		if strings.Contains(asciiFoldString(h), foldedAnchor) {
+			return true
+		}
+	}
+	if len(cm.rawEquals) > 0 {
+		allMatch := true
+		for _, eq := range cm.rawEquals {
+			if !strings.Contains(asciiFoldString(eq), foldedAnchor) {
+				allMatch = false
+				break
+			}
+		}
+		if allMatch {
+			return true
+		}
+	}
+	if len(cm.rawPrefix) > 0 {
+		allMatch := true
+		for _, px := range cm.rawPrefix {
+			if !strings.Contains(asciiFoldString(px), foldedAnchor) {
+				allMatch = false
+				break
+			}
+		}
+		if allMatch {
+			return true
+		}
+	}
+	if len(cm.rawSuffix) > 0 {
+		allMatch := true
+		for _, sx := range cm.rawSuffix {
+			if !strings.Contains(asciiFoldString(sx), foldedAnchor) {
+				allMatch = false
+				break
+			}
+		}
+		if allMatch {
+			return true
+		}
+	}
+	if cm.m.Regex != "" && regexRequiresSubstring(cm.m.Regex, foldedAnchor) {
+		return true
+	}
+	return false
+}
+
+// regexRequiresSubstring conservatively verifies via regexp/syntax AST that every string matched
+// by pattern must contain foldedNeedle after ASCII folding (e.g. rejects "alpha" for "^(alpha|omega)$").
+func regexRequiresSubstring(pattern, foldedNeedle string) bool {
+	if foldedNeedle == "" {
+		return false
+	}
+	re, err := syntax.Parse(pattern, syntax.Perl)
+	if err != nil {
+		return false
+	}
+	return regexASTRequiresSubstring(re.Simplify(), foldedNeedle)
+}
+
+func regexASTRequiresSubstring(n *syntax.Regexp, foldedNeedle string) bool {
+	if n == nil {
+		return false
+	}
+	switch n.Op {
+	case syntax.OpLiteral:
+		return strings.Contains(asciiFoldString(string(n.Rune)), foldedNeedle)
+	case syntax.OpConcat:
+		var litBuf strings.Builder
+		for _, sub := range n.Sub {
+			if sub.Op == syntax.OpLiteral {
+				litBuf.WriteString(asciiFoldString(string(sub.Rune)))
+				if strings.Contains(litBuf.String(), foldedNeedle) {
+					return true
+				}
+				continue
+			}
+			litBuf.Reset()
+			if regexASTRequiresSubstring(sub, foldedNeedle) {
+				return true
+			}
+		}
+		return false
+	case syntax.OpAlternate:
+		if len(n.Sub) == 0 {
+			return false
+		}
+		for _, branch := range n.Sub {
+			if !regexASTRequiresSubstring(branch, foldedNeedle) {
+				return false
+			}
+		}
+		return true
+	case syntax.OpCapture, syntax.OpPlus:
+		return len(n.Sub) == 1 && regexASTRequiresSubstring(n.Sub[0], foldedNeedle)
+	case syntax.OpRepeat:
+		return n.Min >= 1 && len(n.Sub) == 1 && regexASTRequiresSubstring(n.Sub[0], foldedNeedle)
+	default:
+		return false
+	}
+}
+
 func (e *Engine) registerAnchor(field, anchor string, ruleIdx int) {
 	switch field {
 	case "icon_hash":
-		e.exactIconHash[anchor] = append(e.exactIconHash[anchor], ruleIdx)
+		k := strings.TrimSpace(anchor)
+		e.exactIconHash[k] = append(e.exactIconHash[k], ruleIdx)
 	case "dom_hash":
-		e.exactDOMHash[anchor] = append(e.exactDOMHash[anchor], ruleIdx)
+		k := strings.TrimSpace(anchor)
+		e.exactDOMHash[k] = append(e.exactDOMHash[k], ruleIdx)
 	case "body_hash":
-		e.exactBodyHash[anchor] = append(e.exactBodyHash[anchor], ruleIdx)
+		k := strings.TrimSpace(anchor)
+		e.exactBodyHash[k] = append(e.exactBodyHash[k], ruleIdx)
 	case "header_hash":
-		e.exactHeaderHash[anchor] = append(e.exactHeaderHash[anchor], ruleIdx)
+		k := strings.TrimSpace(anchor)
+		e.exactHeaderHash[k] = append(e.exactHeaderHash[k], ruleIdx)
 	case "jarm":
-		e.exactJARM[anchor] = append(e.exactJARM[anchor], ruleIdx)
+		k := strings.TrimSpace(anchor)
+		e.exactJARM[k] = append(e.exactJARM[k], ruleIdx)
 	case "ja4s":
-		e.exactJA4S[anchor] = append(e.exactJA4S[anchor], ruleIdx)
+		k := strings.TrimSpace(anchor)
+		e.exactJA4S[k] = append(e.exactJA4S[k], ruleIdx)
 	case "server":
 		e.serverAC.AddPattern(anchor, ruleIdx)
 	case "title":
@@ -668,95 +1053,101 @@ func (e *Engine) registerAnchor(field, anchor string, ruleIdx int) {
 		e.bannerAC.AddPattern(anchor, ruleIdx)
 	case "cert":
 		e.certAC.AddPattern(anchor, ruleIdx)
-	default:
+	case "", "any":
 		e.anyAC.AddPattern(anchor, ruleIdx)
 	}
 }
 
-// LoadDir recursively loads all .yaml, .yml, and .json rule files from rootDir.
+// LoadDir recursively loads all .yaml, .yml, .json, and .jsonl rule files from rootDir,
+// enforcing single-file size caps and required field validation consistently.
 func LoadDir(rootDir string) (*Engine, error) {
-	var allRules []Rule
-	err := filepath.Walk(rootDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		if info.IsDir() {
-			return nil
-		}
-		ext := strings.ToLower(filepath.Ext(path))
-		switch ext {
-		case ".yaml", ".yml":
-			rules, err := parseSimpleYAMLFile(path)
-			if err != nil {
-				return fmt.Errorf("parse %s: %w", path, err)
-			}
-			allRules = append(allRules, rules...)
-		case ".json":
-			data, err := os.ReadFile(path)
-			if err != nil {
-				return err
-			}
-			var rules []Rule
-			if err := json.Unmarshal(data, &rules); err != nil {
-				return fmt.Errorf("parse %s: %w", path, err)
-			}
-			allRules = append(allRules, rules...)
-		case ".jsonl":
-			rules, err := loadJSONLFile(path)
-			if err != nil {
-				return fmt.Errorf("parse %s: %w", path, err)
-			}
-			allRules = append(allRules, rules...)
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return NewEngine(allRules)
+	return LoadRulesPaths(rootDir)
 }
 
 // LoadRulesPaths loads rules from any combination of directories and .yaml/.json/.jsonl files.
 func LoadRulesPaths(paths ...string) (*Engine, error) {
+	return LoadRulesPathsFiltered(nil, paths...)
+}
+
+// LoadRulesPathsFiltered loads rules from directories and files while skipping any file
+// for which skipFile(path) returns true (e.g. --exclude-silver skipping cpe_auto_silver.jsonl).
+func LoadRulesPathsFiltered(skipFile func(path string) bool, paths ...string) (*Engine, error) {
+	return LoadRulesPathsWithFilters(skipFile, nil, paths...)
+}
+
+// LoadRulesPathsWithFilters loads rules while supporting both file-level and rule-level filtering
+// (e.g. --exclude-silver excluding both silver files and LLM-synthesized rules embedded in gold packs, CG-08).
+func LoadRulesPathsWithFilters(skipFile func(path string) bool, skipRule func(Rule) bool, paths ...string) (*Engine, error) {
 	var allRules []Rule
+	appendFiltered := func(loaded []Rule) {
+		if skipRule == nil {
+			allRules = append(allRules, loaded...)
+			return
+		}
+		for _, r := range loaded {
+			if !skipRule(r) {
+				allRules = append(allRules, r)
+			}
+		}
+	}
 	for _, p := range paths {
 		if strings.TrimSpace(p) == "" {
 			continue
 		}
 		info, err := os.Stat(p)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("stat rule path %q: %w", p, err)
 		}
 		if info.IsDir() {
 			err = filepath.Walk(p, func(fp string, fi os.FileInfo, werr error) error {
 				if werr != nil || fi.IsDir() {
 					return werr
 				}
+				if skipFile != nil && skipFile(fp) {
+					return nil
+				}
 				loaded, lerr := loadSingleRuleFile(fp)
 				if lerr != nil {
 					return lerr
 				}
-				allRules = append(allRules, loaded...)
+				appendFiltered(loaded)
 				return nil
 			})
 			if err != nil {
 				return nil, err
 			}
 		} else {
+			if skipFile != nil && skipFile(p) {
+				continue
+			}
 			loaded, err := loadSingleRuleFile(p)
 			if err != nil {
 				return nil, err
 			}
-			allRules = append(allRules, loaded...)
+			appendFiltered(loaded)
 		}
 	}
 	return NewEngine(allRules)
 }
 
+const maxRuleFileBytes = 64 << 20 // 64 MiB safety cap for single rule file ingestion (DS-11)
+
 func loadSingleRuleFile(path string) ([]Rule, error) {
+	if fi, err := os.Stat(path); err == nil && fi.Size() > maxRuleFileBytes {
+		return nil, fmt.Errorf("%s: rule file size %d exceeds limit %d bytes", path, fi.Size(), maxRuleFileBytes)
+	}
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".yaml", ".yml":
-		return parseSimpleYAMLFile(path)
+		rules, err := parseSimpleYAMLFile(path)
+		if err != nil {
+			return nil, err
+		}
+		for i, r := range rules {
+			if strings.TrimSpace(r.ID) == "" || strings.TrimSpace(r.Product) == "" {
+				return nil, fmt.Errorf("%s[%d]: YAML rule missing required id or product", path, i)
+			}
+		}
+		return rules, nil
 	case ".json":
 		data, err := os.ReadFile(path)
 		if err != nil {
@@ -765,6 +1156,11 @@ func loadSingleRuleFile(path string) ([]Rule, error) {
 		var rules []Rule
 		if err := json.Unmarshal(data, &rules); err != nil {
 			return nil, err
+		}
+		for i, r := range rules {
+			if strings.TrimSpace(r.ID) == "" || strings.TrimSpace(r.Product) == "" {
+				return nil, fmt.Errorf("%s[%d]: JSON rule missing required id or product", path, i)
+			}
 		}
 		return rules, nil
 	case ".jsonl":
@@ -782,15 +1178,21 @@ func loadJSONLFile(path string) ([]Rule, error) {
 	var rules []Rule
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	lineNum := 0
 	for sc.Scan() {
+		lineNum++
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
 			continue
 		}
 		var r Rule
-		if err := json.Unmarshal([]byte(line), &r); err == nil && r.ID != "" && r.Product != "" {
-			rules = append(rules, r)
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			return nil, fmt.Errorf("%s:%d: malformed JSONL rule: %w", path, lineNum, err)
 		}
+		if strings.TrimSpace(r.ID) == "" || strings.TrimSpace(r.Product) == "" {
+			return nil, fmt.Errorf("%s:%d: JSONL rule missing required id or product", path, lineNum)
+		}
+		rules = append(rules, r)
 	}
 	return rules, sc.Err()
 }
@@ -803,8 +1205,6 @@ func (e *Engine) RuleCount() int {
 	return len(e.rules)
 }
 
-// FindRulesByCPE returns loaded fingerprint rules matching the given CPE 2.3 WFN
-// (via exact CPE 2.3 attribute match or normalized vendor/product lookup).
 // HasRuleForCPE checks in O(1) time whether the loaded Engine already has a rule covering
 // target's canonical (part, vendor, product) or normalized product name.
 func (e *Engine) HasRuleForCPE(target cpe.WFN) bool {
@@ -887,7 +1287,18 @@ func (e *Engine) Match(rec *schema.AssetRecord) []schema.FingerprintMatch {
 	}
 	visited := sc.visited
 	gen := sc.gen
-	defer e.scratchPool.Put(sc)
+	defer func() {
+		if cap(sc.hdrBuf) > 64*1024 {
+			sc.hdrBuf = nil
+		}
+		if cap(sc.certBuf) > 64*1024 {
+			sc.certBuf = nil
+		}
+		if cap(sc.anyBuf) > 64*1024 {
+			sc.anyBuf = nil
+		}
+		e.scratchPool.Put(sc)
+	}()
 
 	qctx := query.EvalContext{Asset: rec}
 	type candidateMatch struct {
@@ -916,7 +1327,9 @@ func (e *Engine) Match(rec *schema.AssetRecord) []schema.FingerprintMatch {
 		}
 		cpeStr := ""
 		if cr.rule.CPE != "" {
-			cpeStr = cpe.ApplyVersion(cr.rule.CPE, version)
+			// DS-05: Use SetVersion identically across single-hit and multi-hit paths so an extracted
+			// version and its emitted CPE version always agree regardless of other matched products.
+			cpeStr = cpe.SetVersion(cr.rule.CPE, version)
 		}
 		conf := cr.rule.Confidence
 		if conf <= 0 {
@@ -939,6 +1352,7 @@ func (e *Engine) Match(rec *schema.AssetRecord) []schema.FingerprintMatch {
 	}
 
 	checkExact := func(m map[string][]int, val string) {
+		val = strings.TrimSpace(val)
 		if len(m) == 0 || val == "" {
 			return
 		}
@@ -964,44 +1378,77 @@ func (e *Engine) Match(rec *schema.AssetRecord) []schema.FingerprintMatch {
 		checkExact(e.exactJA4S, rec.TLS.JA4S)
 	}
 
-	// Phase 1: Suricata Sticky-Buffer in-place Flat DFA scans (zero string concat / zero lower copy!)
-	if rec.Banner != "" {
+	// Phase 1: Suricata Sticky-Buffer Flat DFA scans aligned with exact field boundaries (DS-01).
+	hdrPrepared := false
+	if rec.Banner != "" && !e.bannerAC.empty {
 		e.bannerAC.ScanString(rec.Banner, visited, gen, evalCandidate)
-		e.anyAC.ScanString(rec.Banner, visited, gen, evalCandidate)
 	}
 	if rec.HTTP != nil {
-		if rec.HTTP.Server != "" {
+		if rec.HTTP.Server != "" && !e.serverAC.empty {
 			e.serverAC.ScanString(rec.HTTP.Server, visited, gen, evalCandidate)
-			e.anyAC.ScanString(rec.HTTP.Server, visited, gen, evalCandidate)
 		}
-		if rec.HTTP.Title != "" {
+		if rec.HTTP.Title != "" && !e.titleAC.empty {
 			e.titleAC.ScanString(rec.HTTP.Title, visited, gen, evalCandidate)
-			e.anyAC.ScanString(rec.HTTP.Title, visited, gen, evalCandidate)
 		}
-		if rec.HTTP.MetaGenerator != "" {
+		if rec.HTTP.MetaGenerator != "" && !e.metaAC.empty {
 			e.metaAC.ScanString(rec.HTTP.MetaGenerator, visited, gen, evalCandidate)
 		}
-		if !e.headersAC.empty && len(rec.HTTP.Headers) > 0 {
-			sc.hdrBuf = sc.hdrBuf[:0]
-			for k, v := range rec.HTTP.Headers {
-				sc.hdrBuf = append(sc.hdrBuf, k...)
-				sc.hdrBuf = append(sc.hdrBuf, ':', ' ')
-				sc.hdrBuf = append(sc.hdrBuf, v...)
-				sc.hdrBuf = append(sc.hdrBuf, '\n')
+		if (!e.headersAC.empty || !e.anyAC.empty) && len(rec.HTTP.Headers) > 0 {
+			sc.hdrBuf = appendSortedHeaders(sc.hdrBuf[:0], rec.HTTP.Headers)
+			hdrPrepared = true
+			if !e.headersAC.empty {
+				e.headersAC.ScanBytes(sc.hdrBuf, visited, gen, evalCandidate)
 			}
-			e.headersAC.ScanBytes(sc.hdrBuf, visited, gen, evalCandidate)
 		}
-		if rec.HTTP.BodyPreview != "" {
+		if rec.HTTP.BodyPreview != "" && !e.bodyAC.empty {
 			e.bodyAC.ScanString(rec.HTTP.BodyPreview, visited, gen, evalCandidate)
-			e.anyAC.ScanString(rec.HTTP.BodyPreview, visited, gen, evalCandidate)
 		}
 	}
 	if rec.TLS != nil && !e.certAC.empty {
-		e.certAC.ScanString(rec.TLS.Subject, visited, gen, evalCandidate)
-		e.certAC.ScanString(rec.TLS.Issuer, visited, gen, evalCandidate)
-		for _, san := range rec.TLS.SANs {
-			e.certAC.ScanString(san, visited, gen, evalCandidate)
+		// Build exact same space-delimited cert representation as extractField(rec, "cert").
+		cb := sc.certBuf[:0]
+		cb = append(cb, rec.TLS.Subject...)
+		cb = append(cb, ' ')
+		cb = append(cb, rec.TLS.Issuer...)
+		cb = append(cb, ' ')
+		for i, san := range rec.TLS.SANs {
+			if i > 0 {
+				cb = append(cb, ' ')
+			}
+			cb = append(cb, san...)
 		}
+		sc.certBuf = cb
+		e.certAC.ScanBytes(sc.certBuf, visited, gen, evalCandidate)
+	}
+	if !e.anyAC.empty {
+		// Build exact same newline-delimited "any" representation as extractField(rec, "any").
+		ab := sc.anyBuf[:0]
+		ab = append(ab, rec.Banner...)
+		if rec.HTTP != nil {
+			ab = append(ab, '\n')
+			ab = append(ab, rec.HTTP.Server...)
+			ab = append(ab, '\n')
+			ab = append(ab, rec.HTTP.Title...)
+			ab = append(ab, '\n')
+			ab = append(ab, rec.HTTP.MetaGenerator...)
+			if len(rec.HTTP.Headers) > 0 {
+				ab = append(ab, '\n')
+				if !hdrPrepared {
+					sc.hdrBuf = appendSortedHeaders(sc.hdrBuf[:0], rec.HTTP.Headers)
+				}
+				ab = append(ab, sc.hdrBuf...)
+			}
+			ab = append(ab, '\n')
+			ab = append(ab, rec.HTTP.BodyPreview...)
+		}
+		if rec.TLS != nil {
+			ab = append(ab, '\n')
+			ab = append(ab, rec.TLS.Subject...)
+			ab = append(ab, '\n')
+			ab = append(ab, rec.TLS.Issuer...)
+		}
+		sc.anyBuf = ab
+		e.anyAC.ScanBytes(sc.anyBuf, visited, gen, evalCandidate)
 	}
 
 	// Phase 2: Unanchored rules (if any)
@@ -1014,11 +1461,20 @@ func (e *Engine) Match(rec *schema.AssetRecord) []schema.FingerprintMatch {
 	if len(rawMatches) == 0 {
 		return nil
 	}
+	// Sort deterministically by Confidence DESC, RuleID ASC so Excludes resolution is order-independent.
+	if len(rawMatches) > 1 {
+		sort.SliceStable(rawMatches, func(i, j int) bool {
+			if rawMatches[i].match.Confidence != rawMatches[j].match.Confidence {
+				return rawMatches[i].match.Confidence > rawMatches[j].match.Confidence
+			}
+			return rawMatches[i].match.RuleID < rawMatches[j].match.RuleID
+		})
+	}
 	// Apply Wappalyzer-style Excludes respecting confidence priority (prevents mutual annihilation
-	// and prevents an excluded match from transitively excluding a third product).
+	// and prevents an already-suppressed match from transitively excluding a third product).
 	suppressed := make([]bool, len(rawMatches))
 	for i := range rawMatches {
-		if len(rawMatches[i].excludes) == 0 {
+		if suppressed[i] || len(rawMatches[i].excludes) == 0 {
 			continue
 		}
 		for _, ex := range rawMatches[i].excludes {
@@ -1028,7 +1484,8 @@ func (e *Engine) Match(rec *schema.AssetRecord) []schema.FingerprintMatch {
 					continue
 				}
 				if strings.ToLower(strings.TrimSpace(rawMatches[j].match.Product)) == exKey {
-					// If j also excludes i, only suppress j if i has >= confidence (tie: keep earlier).
+					// Because rawMatches is sorted by Confidence DESC and suppressed[i] is checked above,
+					// mutual excludes keep the higher-confidence (or deterministically earlier) winner without annihilating both.
 					jExcludesI := false
 					iKey := strings.ToLower(strings.TrimSpace(rawMatches[i].match.Product))
 					for _, jex := range rawMatches[j].excludes {
@@ -1051,62 +1508,386 @@ func (e *Engine) Match(rec *schema.AssetRecord) []schema.FingerprintMatch {
 		}
 	}
 	if len(matches) > 1 {
-		matches = deduplicateMatches(matches)
+		matches = DeduplicateMatches(matches)
 	}
 	return matches
 }
 
-func deduplicateMatches(in []schema.FingerprintMatch) []schema.FingerprintMatch {
-	seen := make(map[string]int, len(in))
-	out := make([]schema.FingerprintMatch, 0, len(in))
-	for _, m := range in {
-		key := strings.ToLower(strings.TrimSpace(m.Product))
-		if prevIdx, ok := seen[key]; ok {
-			prev := &out[prevIdx]
-			if prev.Version == "" && m.Version != "" {
-				prev.Version = m.Version
-				if strings.Contains(prev.CPE, ":*:") {
-					prev.CPE = strings.Replace(prev.CPE, ":*:", ":"+m.Version+":", 1)
+func matchIdentityParts(m schema.FingerprintMatch) (part, baseKey string) {
+	vend := strings.ToLower(strings.TrimSpace(m.Vendor))
+	cpeProd := ""
+	if m.CPE != "" {
+		if w, err := cpe.Parse(m.CPE); err == nil {
+			p := strings.ToLower(strings.TrimSpace(w.Part))
+			if p != "" && p != "*" && p != "-" {
+				part = p
+			}
+			// Always prefer canonical CPE vendor over free-text display Vendor so two
+			// distinct canonical vendors sharing a display name never collide.
+			if w.Vendor != "" && w.Vendor != "*" && w.Vendor != "-" {
+				vend = strings.ToLower(w.Vendor)
+			}
+			if w.Product != "" && w.Product != "*" && w.Product != "-" {
+				cpeProd = strings.ToLower(w.Product)
+			}
+		}
+	}
+	prod := strings.ToLower(strings.TrimSpace(m.Product))
+	if cpeProd != "" {
+		return part, vend + "|" + cpeProd
+	}
+	return part, vend + "|" + prod
+}
+
+// DeduplicateMatches merges fingerprint matches deterministically and order-independently across
+// DSL and enricher stages while preserving distinct CPE parts (a/o/h) so part-less generic evidence
+// never leaks versions or collapses across ambiguous parts.
+func DeduplicateMatches(in []schema.FingerprintMatch) []schema.FingerprintMatch {
+	if len(in) == 0 {
+		return in
+	}
+	if len(in) == 1 && len(in[0].MergedPartless) == 0 {
+		m := in[0]
+		if m.CPE != "" && m.Version != "" {
+			m.CPE = cpe.SetVersion(m.CPE, m.Version)
+		}
+		return []schema.FingerprintMatch{m}
+	}
+	// Unpack any previously absorbed part-less evidence before recomputing partsByBase so
+	// multi-stage merges are associative with a single-stage merge if another CPE part arrives.
+	hasMergedProvenance := false
+	for i := range in {
+		if in[i].TypedBase != nil && len(in[i].MergedPartless) > 0 {
+			hasMergedProvenance = true
+			break
+		}
+	}
+	if hasMergedProvenance {
+		expanded := make([]schema.FingerprintMatch, 0, len(in)+2)
+		for _, m := range in {
+			if m.TypedBase != nil && len(m.MergedPartless) > 0 {
+				tb := *m.TypedBase
+				tb.TypedBase = nil
+				tb.MergedPartless = nil
+				expanded = append(expanded, tb)
+				for _, pm := range m.MergedPartless {
+					pm.TypedBase = nil
+					pm.MergedPartless = nil
+					expanded = append(expanded, pm)
 				}
+				continue
 			}
-			if prev.CPE == "" && m.CPE != "" {
-				prev.CPE = m.CPE
+			cp := m
+			cp.TypedBase = nil
+			cp.MergedPartless = nil
+			expanded = append(expanded, cp)
+		}
+		in = expanded
+	}
+	if len(in) == 1 {
+		m := in[0]
+		if m.CPE != "" && m.Version != "" {
+			m.CPE = cpe.SetVersion(m.CPE, m.Version)
+		}
+		return []schema.FingerprintMatch{m}
+	}
+	// Pre-scan all distinct non-empty CPE parts per vendor|product baseKey so merging
+	// part-less generic evidence is strictly order-independent across the entire match set.
+	partsByBase := make(map[string]map[string]struct{}, len(in))
+	for _, m := range in {
+		part, baseKey := matchIdentityParts(m)
+		if part != "" {
+			if partsByBase[baseKey] == nil {
+				partsByBase[baseKey] = make(map[string]struct{}, 2)
 			}
-			if m.Confidence > prev.Confidence {
-				prev.Confidence = m.Confidence
+			partsByBase[baseKey][part] = struct{}{}
+		}
+	}
+
+	effectiveVersionConf := func(m schema.FingerprintMatch) int {
+		if m.VersionConfidence > 0 {
+			return m.VersionConfidence
+		}
+		return m.Confidence
+	}
+	effectiveCPEConf := func(m schema.FingerprintMatch) int {
+		if m.CPEConfidence > 0 {
+			return m.CPEConfidence
+		}
+		return m.Confidence
+	}
+	effectiveVendorConf := func(m schema.FingerprintMatch) int {
+		if m.VendorConfidence > 0 {
+			return m.VendorConfidence
+		}
+		return m.Confidence
+	}
+	effectiveProductConf := func(m schema.FingerprintMatch) int {
+		if m.ProductConfidence > 0 {
+			return m.ProductConfidence
+		}
+		return m.Confidence
+	}
+	effectiveCategoryConf := func(m schema.FingerprintMatch) int {
+		if m.CategoryConfidence > 0 {
+			return m.CategoryConfidence
+		}
+		return m.Confidence
+	}
+
+	type mergedSlot struct {
+		match         schema.FingerprintMatch
+		versionConf   int
+		cpeConf       int
+		rawCPE        string // un-version-mutated winning CPE for order-independent tie-breaking
+		vendorConf    int
+		productConf   int
+		categoryConf  int
+		hasTyped      bool
+		firstTyped    schema.FingerprintMatch
+		extraTyped    []schema.FingerprintMatch
+		hasPartless   bool
+		firstPartless schema.FingerprintMatch
+		extraPartless []schema.FingerprintMatch
+	}
+	recordEvidence := func(s *mergedSlot, m schema.FingerprintMatch, part string) {
+		if part != "" {
+			if !s.hasTyped {
+				s.hasTyped = true
+				s.firstTyped = m
+			} else {
+				s.extraTyped = append(s.extraTyped, m)
+			}
+		} else {
+			if !s.hasPartless {
+				s.hasPartless = true
+				s.firstPartless = m
+			} else {
+				s.extraPartless = append(s.extraPartless, m)
+			}
+		}
+	}
+	newSlot := func(m schema.FingerprintMatch, part string) mergedSlot {
+		s := mergedSlot{
+			match:        m,
+			versionConf:  -1,
+			cpeConf:      -1,
+			vendorConf:   -1,
+			productConf:  -1,
+			categoryConf: -1,
+		}
+		recordEvidence(&s, m, part)
+		if m.Version != "" {
+			s.versionConf = effectiveVersionConf(m)
+		}
+		if m.CPE != "" {
+			s.cpeConf = effectiveCPEConf(m)
+			s.rawCPE = m.CPE
+		}
+		if m.Vendor != "" {
+			s.vendorConf = effectiveVendorConf(m)
+		}
+		if m.Product != "" {
+			s.productConf = effectiveProductConf(m)
+		}
+		if m.Category != "" {
+			s.categoryConf = effectiveCategoryConf(m)
+		}
+		if s.match.CPE != "" && s.match.Version != "" {
+			s.match.CPE = cpe.SetVersion(s.match.CPE, s.match.Version)
+		}
+		return s
+	}
+
+	seenFull := make(map[string]int, len(in))
+	seenNoPart := make(map[string]int, len(in))
+	partIdxByBase := make(map[string]int, len(in))
+	slots := make([]mergedSlot, 0, len(in))
+
+	// Resolve every field (confidence, rule ID, version, CPE, display vendor/product/category)
+	// strictly by commutative (confidence desc, lexicographic asc) rules so output never depends
+	// on input slice ordering.
+	mergeInto := func(slot *mergedSlot, m schema.FingerprintMatch, part string) {
+		recordEvidence(slot, m, part)
+		prev := &slot.match
+		if m.Confidence > prev.Confidence {
+			prev.Confidence = m.Confidence
+			if m.RuleID != "" {
 				prev.RuleID = m.RuleID
 			}
-			if prev.Vendor == "" && m.Vendor != "" {
+		} else if m.Confidence == prev.Confidence && m.RuleID != "" && (prev.RuleID == "" || m.RuleID < prev.RuleID) {
+			prev.RuleID = m.RuleID
+		}
+		if m.Version != "" {
+			mVerConf := effectiveVersionConf(m)
+			takeVersion := false
+			if prev.Version == "" || mVerConf > slot.versionConf {
+				takeVersion = true
+			} else if mVerConf == slot.versionConf && m.Version != prev.Version {
+				cmp := cpe.CompareVersion(m.Version, prev.Version)
+				if cmp > 0 || (cmp == 0 && m.Version > prev.Version) {
+					takeVersion = true
+				}
+			}
+			if takeVersion {
+				prev.Version = m.Version
+				slot.versionConf = mVerConf
+			}
+		}
+		if m.CPE != "" {
+			mCPEConf := effectiveCPEConf(m)
+			candKey := cpe.SetVersion(m.CPE, "*")
+			curKey := cpe.SetVersion(slot.rawCPE, "*")
+			if slot.rawCPE == "" || mCPEConf > slot.cpeConf ||
+				(mCPEConf == slot.cpeConf && (candKey < curKey || (candKey == curKey && m.CPE < slot.rawCPE))) {
+				slot.rawCPE = m.CPE
+				prev.CPE = m.CPE
+				slot.cpeConf = mCPEConf
+			}
+		}
+		if prev.CPE != "" && prev.Version != "" {
+			prev.CPE = cpe.SetVersion(slot.rawCPE, prev.Version)
+		}
+		if m.Vendor != "" {
+			mVendorConf := effectiveVendorConf(m)
+			if prev.Vendor == "" || mVendorConf > slot.vendorConf || (mVendorConf == slot.vendorConf && m.Vendor < prev.Vendor) {
 				prev.Vendor = m.Vendor
+				slot.vendorConf = mVendorConf
 			}
-			if len(m.Tags) > 0 {
-				tagSet := make(map[string]bool, len(prev.Tags))
-				for _, t := range prev.Tags {
+		}
+		if m.Product != "" {
+			mProductConf := effectiveProductConf(m)
+			if prev.Product == "" || mProductConf > slot.productConf || (mProductConf == slot.productConf && m.Product < prev.Product) {
+				prev.Product = m.Product
+				slot.productConf = mProductConf
+			}
+		}
+		if m.Category != "" {
+			mCategoryConf := effectiveCategoryConf(m)
+			if prev.Category == "" || mCategoryConf > slot.categoryConf || (mCategoryConf == slot.categoryConf && m.Category < prev.Category) {
+				prev.Category = m.Category
+				slot.categoryConf = mCategoryConf
+			}
+		}
+		if len(m.Tags) > 0 {
+			tagSet := make(map[string]bool, len(prev.Tags))
+			for _, t := range prev.Tags {
+				tagSet[t] = true
+			}
+			for _, t := range m.Tags {
+				if !tagSet[t] {
 					tagSet[t] = true
-				}
-				for _, t := range m.Tags {
-					if !tagSet[t] {
-						tagSet[t] = true
-						prev.Tags = append(prev.Tags, t)
-					}
+					prev.Tags = append(prev.Tags, t)
 				}
 			}
-			if len(m.Implies) > 0 {
-				impSet := make(map[string]bool, len(prev.Implies))
-				for _, imp := range prev.Implies {
+		}
+		if len(m.Implies) > 0 {
+			impSet := make(map[string]bool, len(prev.Implies))
+			for _, imp := range prev.Implies {
+				impSet[imp] = true
+			}
+			for _, imp := range m.Implies {
+				if !impSet[imp] {
 					impSet[imp] = true
+					prev.Implies = append(prev.Implies, imp)
 				}
-				for _, imp := range m.Implies {
-					if !impSet[imp] {
-						impSet[imp] = true
-						prev.Implies = append(prev.Implies, imp)
-					}
-				}
+			}
+		}
+	}
+
+	for _, m := range in {
+		part, baseKey := matchIdentityParts(m)
+		unambiguousSinglePart := len(partsByBase[baseKey]) == 1
+		if part != "" {
+			fullKey := part + "|" + baseKey
+			if prevIdx, ok := seenFull[fullKey]; ok {
+				mergeInto(&slots[prevIdx], m, part)
+				continue
+			}
+			// Merge into an existing CPE-less match ONLY when exactly one CPE part exists for baseKey globally.
+			if prevIdx, ok := seenNoPart[baseKey]; ok && unambiguousSinglePart {
+				mergeInto(&slots[prevIdx], m, part)
+				delete(seenNoPart, baseKey)
+				seenFull[fullKey] = prevIdx
+				partIdxByBase[baseKey] = prevIdx
+				continue
+			}
+			idx := len(slots)
+			slots = append(slots, newSlot(m, part))
+			seenFull[fullKey] = idx
+			if unambiguousSinglePart {
+				partIdxByBase[baseKey] = idx
 			}
 			continue
 		}
-		seen[key] = len(out)
-		out = append(out, m)
+		if prevIdx, ok := seenNoPart[baseKey]; ok {
+			mergeInto(&slots[prevIdx], m, "")
+			continue
+		}
+		if unambiguousSinglePart {
+			if prevIdx, ok := partIdxByBase[baseKey]; ok {
+				mergeInto(&slots[prevIdx], m, "")
+				continue
+			}
+		}
+		idx := len(slots)
+		slots = append(slots, newSlot(m, ""))
+		seenNoPart[baseKey] = idx
+	}
+	out := make([]schema.FingerprintMatch, len(slots))
+	for i := range slots {
+		m := slots[i].match
+		if len(m.Tags) > 1 {
+			m.Tags = append([]string(nil), m.Tags...)
+			sort.Strings(m.Tags)
+		}
+		if len(m.Implies) > 1 {
+			m.Implies = append([]string(nil), m.Implies...)
+			sort.Strings(m.Implies)
+		}
+		if m.Version != "" && slots[i].versionConf > 0 && slots[i].versionConf != m.Confidence {
+			m.VersionConfidence = slots[i].versionConf
+		} else {
+			m.VersionConfidence = 0
+		}
+		if m.CPE != "" && slots[i].cpeConf > 0 && slots[i].cpeConf != m.Confidence {
+			m.CPEConfidence = slots[i].cpeConf
+		} else {
+			m.CPEConfidence = 0
+		}
+		if m.Vendor != "" && slots[i].vendorConf > 0 && slots[i].vendorConf != m.Confidence {
+			m.VendorConfidence = slots[i].vendorConf
+		} else {
+			m.VendorConfidence = 0
+		}
+		if m.Product != "" && slots[i].productConf > 0 && slots[i].productConf != m.Confidence {
+			m.ProductConfidence = slots[i].productConf
+		} else {
+			m.ProductConfidence = 0
+		}
+		if m.Category != "" && slots[i].categoryConf > 0 && slots[i].categoryConf != m.Confidence {
+			m.CategoryConfidence = slots[i].categoryConf
+		} else {
+			m.CategoryConfidence = 0
+		}
+		// If this slot combined typed CPE evidence with part-less evidence under a temporary
+		// single-part assumption, retain the reduced typed base + absorbed part-less evidence
+		// so a later stage introducing another CPE part restores full part ambiguity cleanly.
+		if slots[i].hasTyped && slots[i].hasPartless {
+			typedAll := make([]schema.FingerprintMatch, 0, 1+len(slots[i].extraTyped))
+			typedAll = append(typedAll, slots[i].firstTyped)
+			typedAll = append(typedAll, slots[i].extraTyped...)
+			typedReduced := DeduplicateMatches(typedAll)
+			if len(typedReduced) == 1 {
+				tb := typedReduced[0]
+				m.TypedBase = &tb
+				partlessAll := make([]schema.FingerprintMatch, 0, 1+len(slots[i].extraPartless))
+				partlessAll = append(partlessAll, slots[i].firstPartless)
+				partlessAll = append(partlessAll, slots[i].extraPartless...)
+				m.MergedPartless = DeduplicateMatches(partlessAll)
+			}
+		}
+		out[i] = m
 	}
 	return out
 }
@@ -1144,20 +1925,25 @@ func evaluateRule(cr *compiledRule, rec *schema.AssetRecord, qctx *query.EvalCon
 }
 
 func evalMatcher(cm *compiledMatcher, rec *schema.AssetRecord) (bool, string) {
-	matched := true
+	needsHaystack := len(cm.lowerContains) > 0 || len(cm.lowerEquals) > 0 ||
+		len(cm.lowerPrefix) > 0 || len(cm.lowerSuffix) > 0 ||
+		len(cm.hexBytes) > 0 || cm.re != nil
+	if !needsHaystack && cm.m.StatusCode <= 0 && len(cm.lowerNotContains) == 0 {
+		// Reject empty matchers so they cannot vacuously match every asset.
+		return false, ""
+	}
 	if cm.m.StatusCode > 0 {
 		if rec.HTTP == nil || rec.HTTP.StatusCode != cm.m.StatusCode {
-			matched = false
+			if cm.m.Negate {
+				return true, ""
+			}
+			return false, ""
 		}
 	}
+	matched := true
 	haystack := extractField(rec, cm.m.Field)
-	if matched {
-		needsHaystack := len(cm.lowerContains) > 0 || len(cm.lowerEquals) > 0 ||
-			len(cm.lowerPrefix) > 0 || len(cm.lowerSuffix) > 0 ||
-			len(cm.hexBytes) > 0 || cm.re != nil
-		if haystack == "" && needsHaystack {
-			matched = false
-		}
+	if haystack == "" && needsHaystack {
+		matched = false
 	}
 	if matched && len(cm.lowerEquals) > 0 {
 		trimmed := strings.TrimSpace(haystack)
@@ -1205,13 +1991,13 @@ func evalMatcher(cm *compiledMatcher, rec *schema.AssetRecord) (bool, string) {
 	}
 	if matched && len(cm.lowerPrefix) > 0 {
 		pfOK := false
-		for i, pf := range cm.lowerPrefix {
+		for _, pf := range cm.rawPrefix {
 			if cm.m.CaseSensitive {
-				if strings.HasPrefix(haystack, cm.rawPrefix[i]) {
+				if strings.HasPrefix(haystack, pf) {
 					pfOK = true
 					break
 				}
-			} else if len(haystack) >= len(pf) && strings.EqualFold(haystack[:len(pf)], pf) {
+			} else if hasPrefixFold(haystack, pf) {
 				pfOK = true
 				break
 			}
@@ -1222,13 +2008,13 @@ func evalMatcher(cm *compiledMatcher, rec *schema.AssetRecord) (bool, string) {
 	}
 	if matched && len(cm.lowerSuffix) > 0 {
 		sfOK := false
-		for i, sf := range cm.lowerSuffix {
+		for _, sf := range cm.rawSuffix {
 			if cm.m.CaseSensitive {
-				if strings.HasSuffix(haystack, cm.rawSuffix[i]) {
+				if strings.HasSuffix(haystack, sf) {
 					sfOK = true
 					break
 				}
-			} else if len(haystack) >= len(sf) && strings.EqualFold(haystack[len(haystack)-len(sf):], sf) {
+			} else if hasSuffixFold(haystack, sf) {
 				sfOK = true
 				break
 			}
@@ -1297,8 +2083,82 @@ func protocolMatches(ruleProto, recProto string) bool {
 	return false
 }
 
+// equalFoldRune matches Go's strings.EqualFold Unicode simple case-folding rune-by-rune (DS-03).
+func equalFoldRune(a, b rune) bool {
+	if a == b {
+		return true
+	}
+	if a < b {
+		a, b = b, a
+	}
+	if a < utf8.RuneSelf {
+		return 'A' <= b && b <= 'Z' && a == b+'a'-'A'
+	}
+	r := unicode.SimpleFold(b)
+	for r != b && r < a {
+		r = unicode.SimpleFold(r)
+	}
+	return r == a
+}
+
+// hasPrefixFold reports whether s begins with prefix under Unicode simple case-folding,
+// handling differing UTF-8 byte lengths across equivalent runes (e.g. 'K' vs 'K') (DS-03).
+func hasPrefixFold(s, prefix string) bool {
+	for len(prefix) > 0 {
+		if len(s) == 0 {
+			return false
+		}
+		sr, sw := utf8.DecodeRuneInString(s)
+		pr, pw := utf8.DecodeRuneInString(prefix)
+		if !equalFoldRune(sr, pr) {
+			return false
+		}
+		s = s[sw:]
+		prefix = prefix[pw:]
+	}
+	return true
+}
+
+// hasSuffixFold reports whether s ends with suffix under Unicode simple case-folding,
+// handling differing UTF-8 byte lengths across equivalent runes (e.g. 'K' vs 'K') (DS-03).
+func hasSuffixFold(s, suffix string) bool {
+	for len(suffix) > 0 {
+		if len(s) == 0 {
+			return false
+		}
+		sr, sw := utf8.DecodeLastRuneInString(s)
+		pr, pw := utf8.DecodeLastRuneInString(suffix)
+		if !equalFoldRune(sr, pr) {
+			return false
+		}
+		s = s[:len(s)-sw]
+		suffix = suffix[:len(suffix)-pw]
+	}
+	return true
+}
+
+// normalizeFieldName canonicalizes DSL matcher field names consistently across anchor indexing
+// and direct evaluation (DS-01).
+func normalizeFieldName(f string) string {
+	lf := strings.ToLower(strings.TrimSpace(f))
+	if lf == "header" {
+		return "headers"
+	}
+	return lf
+}
+
+func isKnownMatcherField(f string) bool {
+	switch normalizeFieldName(f) {
+	case "", "any", "banner", "server", "title", "icon_hash", "dom_hash", "body_hash",
+		"header_hash", "jarm", "ja4s", "meta_generator", "body", "headers", "cert":
+		return true
+	default:
+		return false
+	}
+}
+
 func extractField(rec *schema.AssetRecord, field string) string {
-	switch strings.ToLower(field) {
+	switch normalizeFieldName(field) {
 	case "banner":
 		return rec.Banner
 	case "server":
@@ -1351,16 +2211,9 @@ func extractField(rec *schema.AssetRecord, field string) string {
 			return rec.HTTP.BodyPreview
 		}
 		return ""
-	case "headers":
-		if rec.HTTP != nil {
-			var b strings.Builder
-			for k, v := range rec.HTTP.Headers {
-				b.WriteString(k)
-				b.WriteString(": ")
-				b.WriteString(v)
-				b.WriteByte('\n')
-			}
-			return b.String()
+	case "headers", "header":
+		if rec.HTTP != nil && len(rec.HTTP.Headers) > 0 {
+			return string(appendSortedHeaders(nil, rec.HTTP.Headers))
 		}
 		return ""
 	case "cert":
@@ -1368,7 +2221,7 @@ func extractField(rec *schema.AssetRecord, field string) string {
 			return rec.TLS.Subject + " " + rec.TLS.Issuer + " " + strings.Join(rec.TLS.SANs, " ")
 		}
 		return ""
-	default: // "any"
+	case "", "any":
 		var b strings.Builder
 		b.WriteString(rec.Banner)
 		if rec.HTTP != nil {
@@ -1378,11 +2231,9 @@ func extractField(rec *schema.AssetRecord, field string) string {
 			b.WriteString(rec.HTTP.Title)
 			b.WriteByte('\n')
 			b.WriteString(rec.HTTP.MetaGenerator)
-			for k, v := range rec.HTTP.Headers {
+			if len(rec.HTTP.Headers) > 0 {
 				b.WriteByte('\n')
-				b.WriteString(k)
-				b.WriteString(": ")
-				b.WriteString(v)
+				b.Write(appendSortedHeaders(nil, rec.HTTP.Headers))
 			}
 			b.WriteByte('\n')
 			b.WriteString(rec.HTTP.BodyPreview)
@@ -1394,241 +2245,79 @@ func extractField(rec *schema.AssetRecord, field string) string {
 			b.WriteString(rec.TLS.Issuer)
 		}
 		return b.String()
+	default:
+		// DS-03: Unknown field names are isolated and never fall back to "any"/banner.
+		return ""
 	}
 }
 
-// parseSimpleYAMLFile parses clean-room V1 and V2 (nested matchers) YAML rule files without external deps.
+func appendSortedHeaders(dst []byte, hdrs map[string]string) []byte {
+	keys := make([]string, 0, len(hdrs))
+	for k := range hdrs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		dst = append(dst, k...)
+		dst = append(dst, ':', ' ')
+		dst = append(dst, hdrs[k]...)
+		dst = append(dst, '\n')
+	}
+	return dst
+}
+
+func lowercaseYAMLMappingKeys(n *yaml.Node) {
+	if n == nil {
+		return
+	}
+	switch n.Kind {
+	case yaml.DocumentNode, yaml.SequenceNode:
+		for _, c := range n.Content {
+			lowercaseYAMLMappingKeys(c)
+		}
+	case yaml.MappingNode:
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			if n.Content[i].Kind == yaml.ScalarNode {
+				n.Content[i].Value = strings.ToLower(strings.TrimSpace(n.Content[i].Value))
+			}
+			lowercaseYAMLMappingKeys(n.Content[i+1])
+		}
+	}
+}
+
+// parseSimpleYAMLFile parses CFS V1/V2 YAML rule files (including multi-document streams and UTF-8 BOM)
+// using the standard YAML 1.2 parser gopkg.in/yaml.v3.
 func parseSimpleYAMLFile(path string) ([]Rule, error) {
-	f, err := os.Open(path)
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = f.Close() }()
+	raw = bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf"))
 
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	var rules []Rule
-	var cur *Rule
-	var inMatchers bool
-	var curMatcher *Matcher
-
-	flushMatcher := func() {
-		if cur != nil && curMatcher != nil {
-			cur.Matchers = append(cur.Matchers, *curMatcher)
-			curMatcher = nil
+	sawDoc := false
+	for {
+		var node yaml.Node
+		if err := dec.Decode(&node); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, fmt.Errorf("yaml: decode %s: %w", path, err)
 		}
+		if node.Kind == 0 || (node.Kind == yaml.DocumentNode && len(node.Content) == 1 && node.Content[0].Tag == "!!null") {
+			continue
+		}
+		sawDoc = true
+		lowercaseYAMLMappingKeys(&node)
+		var docRules []Rule
+		if err := node.Decode(&docRules); err != nil {
+			return nil, fmt.Errorf("yaml: decode rules in %s: %w", path, err)
+		}
+		rules = append(rules, docRules...)
 	}
-
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		rawLine := scanner.Text()
-		trimmed := strings.TrimSpace(rawLine)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		indent := len(rawLine) - len(strings.TrimLeft(rawLine, " "))
-
-		if indent == 0 && strings.HasPrefix(trimmed, "- ") {
-			flushMatcher()
-			if cur != nil {
-				rules = append(rules, *cur)
-			}
-			cur = &Rule{}
-			inMatchers = false
-			trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "- "))
-		}
-		if cur == nil {
-			continue
-		}
-
-		// Matcher items live indented under "matchers:" (indent >= 4, or "- field:" at indent >= 2).
-		// Rule-level keys after matchers: sit at indent == 2 without "- " and must exit inMatchers!
-		if inMatchers && (indent >= 4 || (indent >= 2 && strings.HasPrefix(trimmed, "- "))) {
-			if strings.HasPrefix(trimmed, "- ") {
-				flushMatcher()
-				curMatcher = &Matcher{}
-				trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "- "))
-			}
-			if curMatcher == nil {
-				continue
-			}
-			colon := strings.IndexByte(trimmed, ':')
-			if colon <= 0 {
-				continue
-			}
-			key := strings.TrimSpace(trimmed[:colon])
-			val := unquoteYAML(stripYAMLComment(strings.TrimSpace(trimmed[colon+1:])))
-			switch key {
-			case "field":
-				curMatcher.Field = val
-			case "contains":
-				curMatcher.Contains = parseInlineList(val)
-			case "not_contains":
-				curMatcher.NotContains = parseInlineList(val)
-			case "equals":
-				curMatcher.Equals = parseInlineList(val)
-			case "prefix":
-				curMatcher.Prefix = parseInlineList(val)
-			case "suffix":
-				curMatcher.Suffix = parseInlineList(val)
-			case "hex":
-				curMatcher.Hex = parseInlineList(val)
-			case "fast_pattern":
-				curMatcher.FastPattern = val
-			case "case_sensitive":
-				curMatcher.CaseSensitive = strings.EqualFold(val, "true")
-			case "negate":
-				curMatcher.Negate = strings.EqualFold(val, "true")
-			case "regex":
-				curMatcher.Regex = val
-			case "status_code":
-				if sc, err := strconv.Atoi(val); err == nil {
-					curMatcher.StatusCode = sc
-				}
-			}
-			continue
-		}
-
-		if indent <= 2 && inMatchers {
-			flushMatcher()
-			inMatchers = false
-		}
-
-		colon := strings.IndexByte(trimmed, ':')
-		if colon <= 0 {
-			continue
-		}
-		key := strings.TrimSpace(trimmed[:colon])
-		val := unquoteYAML(stripYAMLComment(strings.TrimSpace(trimmed[colon+1:])))
-
-		switch key {
-		case "id":
-			cur.ID = val
-		case "product":
-			cur.Product = val
-		case "vendor":
-			cur.Vendor = val
-		case "category":
-			cur.Category = val
-		case "protocol":
-			cur.Protocol = val
-		case "cpe":
-			cur.CPE = val
-		case "confidence":
-			if c, err := strconv.Atoi(val); err == nil {
-				cur.Confidence = c
-			}
-		case "implies":
-			cur.Implies = parseInlineList(val)
-		case "excludes":
-			cur.Excludes = parseInlineList(val)
-		case "expr":
-			cur.Expr = val
-		case "field":
-			cur.Field = val
-		case "regex":
-			cur.Regex = val
-		case "version_regex":
-			cur.VersionRegex = val
-		case "condition":
-			cur.Condition = val
-		case "contains":
-			cur.Contains = parseInlineList(val)
-		case "not_contains":
-			cur.NotContains = parseInlineList(val)
-		case "tags":
-			cur.Tags = parseInlineList(val)
-		case "matchers":
-			inMatchers = true
-		}
+	if sawDoc && len(rules) == 0 {
+		return nil, fmt.Errorf("yaml: no rule entries found in %s", path)
 	}
-	flushMatcher()
-	if cur != nil {
-		rules = append(rules, *cur)
-	}
-	return rules, scanner.Err()
-}
-
-func stripYAMLComment(s string) string {
-	var quote byte
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if quote != 0 {
-			if c == '\\' && quote == '"' && i+1 < len(s) {
-				i++
-				continue
-			}
-			if c == quote {
-				quote = 0
-			}
-			continue
-		}
-		if c == '"' || c == '\'' {
-			quote = c
-			continue
-		}
-		if c == '#' && (i == 0 || s[i-1] == ' ' || s[i-1] == '\t') {
-			return strings.TrimSpace(s[:i])
-		}
-	}
-	return s
-}
-
-func unquoteYAML(s string) string {
-	if len(s) >= 2 {
-		if s[0] == '"' && s[len(s)-1] == '"' {
-			inner := s[1 : len(s)-1]
-			inner = strings.ReplaceAll(inner, `\"`, `"`)
-			inner = strings.ReplaceAll(inner, `\\`, `\`)
-			return inner
-		}
-		if s[0] == '\'' && s[len(s)-1] == '\'' {
-			return strings.ReplaceAll(s[1:len(s)-1], `''`, `'`)
-		}
-	}
-	return s
-}
-
-func parseInlineList(s string) []string {
-	s = strings.TrimSpace(s)
-	s = strings.TrimPrefix(s, "[")
-	s = strings.TrimSuffix(s, "]")
-	if strings.TrimSpace(s) == "" {
-		return nil
-	}
-	var out []string
-	var cur strings.Builder
-	var quote byte
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if quote != 0 {
-			if c == '\\' && quote == '"' && i+1 < len(s) {
-				cur.WriteByte(c)
-				cur.WriteByte(s[i+1])
-				i++
-				continue
-			}
-			if c == quote {
-				quote = 0
-			}
-			cur.WriteByte(c)
-			continue
-		}
-		if c == '"' || c == '\'' {
-			quote = c
-			cur.WriteByte(c)
-			continue
-		}
-		if c == ',' {
-			item := unquoteYAML(strings.TrimSpace(cur.String()))
-			if item != "" {
-				out = append(out, item)
-			}
-			cur.Reset()
-			continue
-		}
-		cur.WriteByte(c)
-	}
-	if item := unquoteYAML(strings.TrimSpace(cur.String())); item != "" {
-		out = append(out, item)
-	}
-	return out
+	return rules, nil
 }

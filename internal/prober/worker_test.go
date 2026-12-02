@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cyberspace-scanner/cyberspace-scanner/pkg/netengine"
 	"github.com/cyberspace-scanner/cyberspace-scanner/pkg/schema"
 	"github.com/cyberspace-scanner/cyberspace-scanner/pkg/transport"
 )
@@ -142,5 +143,80 @@ func TestWorkerRunUDPFakeBreakerAndLiveHTTP(t *testing.T) {
 	}
 	if !sawUDP || !sawHTTP || !sawFake {
 		t.Fatalf("expected UDP=%v HTTP=%v SuspectFake=%v to all be true; records=%+v", sawUDP, sawHTTP, sawFake, got)
+	}
+}
+
+func TestWorkerExcludeListAndAltSvcScopeGuard(t *testing.T) {
+	// Start an HTTP server advertising an arbitrary out-of-scope Alt-Svc UDP port.
+	udpPC, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	defer func() { _ = udpPC.Close() }()
+	_, udpPortStr, _ := net.SplitHostPort(udpPC.LocalAddr().String())
+
+	gotUDPPkt := make(chan struct{}, 1)
+	go func() {
+		buf := make([]byte, 1500)
+		_ = udpPC.SetReadDeadline(time.Now().Add(800 * time.Millisecond))
+		if n, _, rerr := udpPC.ReadFrom(buf); rerr == nil && n > 0 {
+			gotUDPPkt <- struct{}{}
+		}
+	}()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Alt-Svc", `h3=":`+udpPortStr+`"`)
+		_, _ = w.Write([]byte("<html><title>AltSvc Test</title></html>"))
+	}))
+	defer srv.Close()
+
+	host, portStr, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	portNum, _ := strconv.Atoi(portStr)
+
+	bus := transport.NewInMemBus(32)
+	outCh, _ := bus.Subscribe(transport.TopicScanProbed, 16)
+	w := NewWorker(bus, Config{
+		Workers:      1,
+		ProbeTimeout: 1 * time.Second,
+	})
+	w.handleHit(context.Background(), &schema.DiscoveryHit{
+		TaskID:       "t-altsvc",
+		IP:           host,
+		Port:         uint16(portNum),
+		Transport:    "tcp",
+		ProtocolHint: "http",
+	})
+	select {
+	case <-gotUDPPkt:
+		t.Fatalf("Alt-Svc coerced prober into probing out-of-scope UDP port %s", udpPortStr)
+	case <-time.After(250 * time.Millisecond):
+	}
+	select {
+	case msg := <-outCh:
+		rec := msg.(*schema.AssetRecord)
+		if rec.HTTP == nil || rec.HTTP.Title != "AltSvc Test" {
+			t.Fatalf("unexpected HTTP record: %+v", rec)
+		}
+	default:
+		t.Fatal("expected HTTP record to be published")
+	}
+
+	// Verify ExcludeList blocks dialing completely in prober.
+	ex, err := netengine.NewExcludeList([]string{"127.0.0.1/32"})
+	if err != nil {
+		t.Fatalf("NewExcludeList: %v", err)
+	}
+	wEx := NewWorker(bus, Config{Workers: 1, Exclude: ex})
+	wEx.handleHit(context.Background(), &schema.DiscoveryHit{
+		TaskID:       "t-ex",
+		IP:           "127.0.0.1",
+		Port:         uint16(portNum),
+		Transport:    "tcp",
+		ProtocolHint: "http",
+	})
+	select {
+	case msg := <-outCh:
+		t.Fatalf("expected excluded IP hit to be dropped, got %+v", msg)
+	default:
 	}
 }

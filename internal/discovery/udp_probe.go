@@ -98,8 +98,12 @@ func (p *NTPProbe) Prepare(_ ProbeTarget, cookie uint64, dst []byte) (int, error
 	return 48, nil
 }
 
-func (p *NTPProbe) Classify(target ProbeTarget, resp []byte, _ uint64, rxTime time.Time) (*schema.DiscoveryHit, bool) {
+func (p *NTPProbe) Classify(target ProbeTarget, resp []byte, cookie uint64, rxTime time.Time) (*schema.DiscoveryHit, bool) {
 	if len(resp) < 48 || (resp[0]&0x07) != 4 { // Mode=4 (server)
+		return nil, false
+	}
+	// RFC 5905: NTP server echoes client Transmit Timestamp (dst[40:48]) into Origin Timestamp (resp[24:32]).
+	if cookie != 0 && binary.BigEndian.Uint64(resp[24:32]) != cookie {
 		return nil, false
 	}
 	stratum := resp[1]
@@ -141,8 +145,88 @@ func (p *SNMPv2cProbe) Prepare(_ ProbeTarget, cookie uint64, dst []byte) (int, e
 	return len(pkt), nil
 }
 
-func (p *SNMPv2cProbe) Classify(target ProbeTarget, resp []byte, _ uint64, rxTime time.Time) (*schema.DiscoveryHit, bool) {
+// parseBERLen reads a DER/BER definite length at b[pos:], returning (length, nextPos, ok).
+func parseBERLen(b []byte, pos int) (int, int, bool) {
+	if pos >= len(b) {
+		return 0, 0, false
+	}
+	l := int(b[pos])
+	pos++
+	if l < 0x80 {
+		return l, pos, pos+l <= len(b)
+	}
+	numOctets := l & 0x7f
+	if numOctets == 0 || numOctets > 4 || pos+numOctets > len(b) {
+		return 0, 0, false
+	}
+	n := 0
+	for i := 0; i < numOctets; i++ {
+		n = (n << 8) | int(b[pos+i])
+	}
+	pos += numOctets
+	return n, pos, pos+n <= len(b)
+}
+
+// extractSNMPRequestID parses an SNMPv1/v2c BER packet and extracts the PDU request-id integer.
+func extractSNMPRequestID(resp []byte) (uint32, bool) {
 	if len(resp) < 16 || resp[0] != 0x30 {
+		return 0, false
+	}
+	_, pos, ok := parseBERLen(resp, 1)
+	if !ok {
+		return 0, false
+	}
+	// Version INTEGER (0x02)
+	if pos >= len(resp) || resp[pos] != 0x02 {
+		return 0, false
+	}
+	vLen, next, ok := parseBERLen(resp, pos+1)
+	if !ok {
+		return 0, false
+	}
+	pos = next + vLen
+	// Community OCTET STRING (0x04)
+	if pos >= len(resp) || resp[pos] != 0x04 {
+		return 0, false
+	}
+	cLen, next, ok := parseBERLen(resp, pos+1)
+	if !ok {
+		return 0, false
+	}
+	pos = next + cLen
+	// PDU tag: ONLY accept response PDUs (0xa2 GetResponse-PDU, 0xa8 Report-PDU),
+	// rejecting echoed GetRequest-PDU (0xa0) or other request-type PDUs (DI-02).
+	if pos >= len(resp) || (resp[pos] != 0xa2 && resp[pos] != 0xa8) {
+		return 0, false
+	}
+	_, pos, ok = parseBERLen(resp, pos+1)
+	if !ok {
+		return 0, false
+	}
+	// Request-ID INTEGER (0x02)
+	if pos >= len(resp) || resp[pos] != 0x02 {
+		return 0, false
+	}
+	idLen, next, ok := parseBERLen(resp, pos+1)
+	if !ok || idLen <= 0 || idLen > 5 {
+		return 0, false
+	}
+	var reqID uint32
+	for i := 0; i < idLen; i++ {
+		reqID = (reqID << 8) | uint32(resp[next+i])
+	}
+	return reqID, true
+}
+
+func (p *SNMPv2cProbe) Classify(target ProbeTarget, resp []byte, cookie uint64, rxTime time.Time) (*schema.DiscoveryHit, bool) {
+	if len(resp) < 16 || resp[0] != 0x30 {
+		return nil, false
+	}
+	reqID, ok := extractSNMPRequestID(resp)
+	if !ok {
+		return nil, false
+	}
+	if cookie != 0 && reqID != uint32(cookie&0x7fffffff) {
 		return nil, false
 	}
 	return &schema.DiscoveryHit{
@@ -252,6 +336,10 @@ func (p *BACnetProbe) Prepare(_ ProbeTarget, _ uint64, dst []byte) (int, error) 
 
 func (p *BACnetProbe) Classify(target ProbeTarget, resp []byte, _ uint64, rxTime time.Time) (*schema.DiscoveryHit, bool) {
 	if len(resp) < 6 || resp[0] != 0x81 {
+		return nil, false
+	}
+	// Reject echoed Original-Unicast Confirmed-REQ (APDU PDU type 0x00).
+	if resp[1] == 0x0a && len(resp) >= 7 && (resp[6]&0xf0) == 0x00 {
 		return nil, false
 	}
 	return &schema.DiscoveryHit{

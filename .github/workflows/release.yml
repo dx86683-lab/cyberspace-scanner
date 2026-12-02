@@ -72,6 +72,7 @@ jobs:
             rm -rf "${STAGE}"
           done
 
+          go list -m -json all > "dist/cyberspace-scanner_${TAG}_sbom-go-modules.json"
           (cd dist && sha256sum cyberspace-scanner_* > SHA256SUMS.txt)
           ls -lh dist/
 

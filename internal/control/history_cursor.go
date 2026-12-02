@@ -2,11 +2,14 @@ package control
 
 import (
 	"encoding/base64"
+	"errors"
 	"net"
 	"net/http"
 	"net/netip"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/cyberspace-scanner/cyberspace-scanner/pkg/query"
 	"github.com/cyberspace-scanner/cyberspace-scanner/pkg/schema"
@@ -73,10 +76,16 @@ func (s *SearchServer) handleSearchNext(w http.ResponseWriter, r *http.Request) 
 	var pageRecs []schema.AssetRecord
 	var nextCursor string
 
+	tenant := tenantFromRequest(r)
 	if s.os != nil {
-		total, pageRecs, nextCursor, err = s.os.SearchAfter(r.Context(), expr, size, cursor)
+		// AP-01: Filter by tenant natively inside OpenSearch BEFORE sort_values / nextCursor generation.
+		total, pageRecs, nextCursor, err = s.os.SearchAfterForTenant(r.Context(), expr, tenant, size, cursor)
 		if err != nil {
-			writeJSONStatus(w, http.StatusBadGateway, map[string]any{"error": true, "errmsg": err.Error()})
+			status := http.StatusBadGateway
+			if errors.Is(err, storage.ErrInvalidCursor) {
+				status = http.StatusBadRequest
+			}
+			writeJSONStatus(w, status, map[string]any{"error": true, "errmsg": err.Error()})
 			return
 		}
 	} else {
@@ -97,7 +106,7 @@ func (s *SearchServer) handleSearchNext(w http.ResponseWriter, r *http.Request) 
 		assets := s.snapshotAssets()
 		matched := make([]schema.AssetRecord, 0, min(len(assets), size))
 		for i := range assets {
-			if expr.Eval(&assets[i]) {
+			if assetVisibleToTenant(&assets[i], tenant) && expr.Eval(&assets[i]) {
 				matched = append(matched, assets[i])
 			}
 		}
@@ -130,6 +139,9 @@ func (s *SearchServer) handleSearchNext(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	if pageRecs == nil {
+		pageRecs = make([]schema.AssetRecord, 0)
+	}
 	writeJSON(w, map[string]any{
 		"error":   false,
 		"query":   q,
@@ -246,7 +258,9 @@ func projectAssetRow(a *schema.AssetRecord, fields []string) []string {
 				row[i] = strconv.Itoa(a.Risk.Score)
 			}
 		case "lastupdatetime", "probed_at":
-			row[i] = a.ProbedAt.Format("2006-01-02 15:04:05")
+			if !a.ProbedAt.IsZero() {
+				row[i] = a.ProbedAt.UTC().Format("2006-01-02 15:04:05")
+			}
 		}
 	}
 	return row
@@ -265,7 +279,7 @@ func (s *SearchServer) handleHistory(w http.ResponseWriter, r *http.Request) {
 		writeJSONStatus(w, http.StatusBadRequest, map[string]any{"error": "invalid ip in /api/v1/history/{ip}"})
 		return
 	}
-	ip := addr.String()
+	ip := addr.Unmap().String()
 
 	var portFilter uint16
 	if ps := strings.TrimSpace(r.URL.Query().Get("port")); ps != "" {
@@ -281,22 +295,29 @@ func (s *SearchServer) handleHistory(w http.ResponseWriter, r *http.Request) {
 		limit = 100
 	}
 
-	var snapshots []schema.AssetRecord
+	tenant := tenantFromRequest(r)
+	snapshots := make([]schema.AssetRecord, 0)
 	if s.os != nil {
-		snapshots, err = s.os.AssetHistory(r.Context(), ip, portFilter, limit)
+		snapshots, err = s.os.AssetHistoryForTenant(r.Context(), ip, portFilter, tenant, limit)
 		if err != nil {
 			writeJSONStatus(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 			return
+		}
+		if snapshots == nil {
+			snapshots = make([]schema.AssetRecord, 0)
 		}
 	} else {
 		s.mu.RLock()
 		raw := s.history[ip]
 		for i := range raw {
-			if portFilter == 0 || raw[i].Port == portFilter {
+			if (portFilter == 0 || raw[i].Port == portFilter) && assetVisibleToTenant(&raw[i], tenant) {
 				snapshots = append(snapshots, raw[i])
 			}
 		}
 		s.mu.RUnlock()
+		sort.SliceStable(snapshots, func(i, j int) bool {
+			return snapshots[i].ProbedAt.Before(snapshots[j].ProbedAt)
+		})
 		if len(snapshots) > limit {
 			snapshots = snapshots[len(snapshots)-limit:]
 		}
@@ -309,7 +330,7 @@ func (s *SearchServer) handleHistory(w http.ResponseWriter, r *http.Request) {
 		Changes  []storage.FieldChange `json:"changes"`
 	}
 	lastByKey := make(map[string]*schema.AssetRecord)
-	var diffs []diffEntry
+	diffs := make([]diffEntry, 0)
 	for i := range snapshots {
 		cur := &snapshots[i]
 		key := cur.Key()
@@ -317,8 +338,8 @@ func (s *SearchServer) handleHistory(w http.ResponseWriter, r *http.Request) {
 			if ch := storage.DiffAssets(prev, cur); len(ch) > 0 {
 				diffs = append(diffs, diffEntry{
 					AssetKey: key,
-					From:     prev.ProbedAt.Format("2006-01-02T15:04:05Z"),
-					To:       cur.ProbedAt.Format("2006-01-02T15:04:05Z"),
+					From:     prev.ProbedAt.UTC().Format(time.RFC3339),
+					To:       cur.ProbedAt.UTC().Format(time.RFC3339),
 					Changes:  ch,
 				})
 			}

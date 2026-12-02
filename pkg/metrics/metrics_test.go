@@ -63,3 +63,13 @@ func TestRegistryConcurrentUpdatesAndPrometheusFormat(t *testing.T) {
 		t.Fatalf("HTTP handler output diverged from RenderPrometheus")
 	}
 }
+
+func TestPrometheusTaskIDLabelEscaping(t *testing.T) {
+	reg := &Registry{}
+	reg.RecordTaskBuffered("t\\1\"quote\nline\ttab", 10)
+	body := reg.RenderPrometheus()
+	wantLabel := `task_id="t\\1\"quote\nline tab"`
+	if !strings.Contains(body, wantLabel) {
+		t.Fatalf("expected Prometheus 0.0.4 escaped task_id %q, got:\n%s", wantLabel, body)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/netip"
 	"sort"
 	"strings"
 	"time"
@@ -27,31 +28,48 @@ type HostPort struct {
 
 // ScanTask represents a unit of discovery work dispatched by control.
 type ScanTask struct {
-	TaskID        string              `json:"task_id"`
-	Targets       []string            `json:"targets"`
-	Ports         []uint16            `json:"ports"`
-	ExplicitPairs []HostPort          `json:"explicit_pairs,omitempty"`
-	UDP           bool                `json:"udp,omitempty"`
-	UDPPorts      []uint16            `json:"udp_ports,omitempty"`
-	Profile       Profile             `json:"profile"`
-	RatePPS       int                 `json:"rate_pps"`
-	ShardID       uint64              `json:"shard_id"`
-	ShardTotal    uint64              `json:"shard_total"`
-	SNIMap        map[string][]string `json:"sni_map,omitempty"`
+	TaskID            string              `json:"task_id"`
+	Tenant            string              `json:"tenant,omitempty"`
+	Targets           []string            `json:"targets"`
+	Exclude           []string            `json:"exclude,omitempty"`
+	Ports             []uint16            `json:"ports"`
+	ExplicitPairs     []HostPort          `json:"explicit_pairs,omitempty"`
+	UDP               bool                `json:"udp,omitempty"`
+	UDPPorts          []uint16            `json:"udp_ports,omitempty"`
+	Profile           Profile             `json:"profile"`
+	RatePPS           int                 `json:"rate_pps"`
+	MaxOpenPortsPerIP int                 `json:"max_open_ports_per_ip,omitempty"`
+	ShardID           uint64              `json:"shard_id"`
+	ShardTotal        uint64              `json:"shard_total"`
+	Generation        int64               `json:"generation,omitempty"`
+	SNIMap            map[string][]string `json:"sni_map,omitempty"`
+}
+
+// CancelBroadcast is published on TopicScanCancel to abort in-flight distributed shards/probes (CT-05).
+type CancelBroadcast struct {
+	TaskID      string    `json:"task_id"`
+	Generation  int64     `json:"generation,omitempty"`
+	Tenant      string    `json:"tenant,omitempty"`
+	Reason      string    `json:"reason,omitempty"`
+	CancelledAt time.Time `json:"cancelled_at"`
 }
 
 // DiscoveryHit represents a responsive L4 target emitted by discovery.
 type DiscoveryHit struct {
-	TaskID        string    `json:"task_id"`
-	IP            string    `json:"ip"`
-	Port          uint16    `json:"port"`
-	Transport     string    `json:"transport"` // "tcp" | "udp"
-	ProtocolHint  string    `json:"protocol_hint,omitempty"`
-	InitialBanner []byte    `json:"initial_banner,omitempty"`
-	TCP           *TCPInfo  `json:"tcp,omitempty"`
-	RTTMillis     float64   `json:"rtt_ms,omitempty"`
-	SNIs          []string  `json:"snis,omitempty"`
-	DiscoveredAt  time.Time `json:"discovered_at"`
+	TaskID            string    `json:"task_id"`
+	Tenant            string    `json:"tenant,omitempty"`
+	IP                string    `json:"ip"`
+	Port              uint16    `json:"port"`
+	Transport         string    `json:"transport"` // "tcp" | "udp"
+	AllowUDP          bool      `json:"allow_udp,omitempty"`
+	MaxOpenPortsPerIP int       `json:"max_open_ports_per_ip,omitempty"`
+	Exclude           []string  `json:"exclude,omitempty"`
+	ProtocolHint      string    `json:"protocol_hint,omitempty"`
+	InitialBanner     []byte    `json:"initial_banner,omitempty"`
+	TCP               *TCPInfo  `json:"tcp,omitempty"`
+	RTTMillis         float64   `json:"rtt_ms,omitempty"`
+	SNIs              []string  `json:"snis,omitempty"`
+	DiscoveredAt      time.Time `json:"discovered_at"`
 }
 
 // TLSInfo captures TLS handshake, JARM/JA4S, and X.509 certificate compliance metadata.
@@ -77,6 +95,8 @@ type TLSInfo struct {
 	SerialNumber       string    `json:"serial_number,omitempty"`
 	IsCA               bool      `json:"is_ca,omitempty"`
 	TrustedCA          bool      `json:"trusted_ca,omitempty"`
+	ChainTrusted       bool      `json:"chain_trusted,omitempty"`
+	HostnameMismatch   bool      `json:"hostname_mismatch,omitempty"`
 	SelfSigned         bool      `json:"self_signed,omitempty"`
 	Expired            bool      `json:"expired,omitempty"`
 	ExpiringDays       int       `json:"expiring_days,omitempty"`
@@ -165,16 +185,35 @@ type ICSInfo struct {
 	Copyright       string `json:"copyright,omitempty"`
 }
 
+// GeoPoint represents a WGS84 latitude/longitude coordinate pair compatible with OpenSearch geo_point.
+type GeoPoint struct {
+	Lat float64 `json:"lat"`
+	Lon float64 `json:"lon"`
+}
+
+// GeoCluster represents an aggregated geographic point bucket returned by /api/v1/stats for map/globe plotting.
+type GeoCluster struct {
+	Lat       float64 `json:"lat"`
+	Lon       float64 `json:"lon"`
+	Country   string  `json:"country,omitempty"`
+	Region    string  `json:"region,omitempty"`
+	City      string  `json:"city,omitempty"`
+	Count     int     `json:"count"`
+	Precision string  `json:"precision,omitempty"` // "city" | "grid" | "country"
+}
+
 // GeoInfo captures IP geolocation, ASN, cloud provider, and network scope intelligence.
 type GeoInfo struct {
-	Country       string `json:"country,omitempty"`
-	Region        string `json:"region,omitempty"`
-	City          string `json:"city,omitempty"`
-	ASN           string `json:"asn,omitempty"`
-	Org           string `json:"org,omitempty"`
-	CloudProvider string `json:"cloud_provider,omitempty"`
-	IsCDN         bool   `json:"is_cdn,omitempty"`
-	IsPrivate     bool   `json:"is_private,omitempty"`
+	Country        string    `json:"country,omitempty"`
+	Region         string    `json:"region,omitempty"`
+	City           string    `json:"city,omitempty"`
+	Location       *GeoPoint `json:"location,omitempty"`
+	AccuracyRadius uint16    `json:"accuracy_radius,omitempty"`
+	ASN            string    `json:"asn,omitempty"`
+	Org            string    `json:"org,omitempty"`
+	CloudProvider  string    `json:"cloud_provider,omitempty"`
+	IsCDN          bool      `json:"is_cdn,omitempty"`
+	IsPrivate      bool      `json:"is_private,omitempty"`
 }
 
 // RiskInfo captures automated security exposure scoring and findings.
@@ -186,15 +225,42 @@ type RiskInfo struct {
 
 // FingerprintMatch records a matched product, optional version, CPE, confidence, and inferred components.
 type FingerprintMatch struct {
-	RuleID     string   `json:"rule_id"`
-	Product    string   `json:"product"`
-	Vendor     string   `json:"vendor,omitempty"`
-	Category   string   `json:"category,omitempty"`
-	Version    string   `json:"version,omitempty"`
-	CPE        string   `json:"cpe,omitempty"`
-	Confidence int      `json:"confidence,omitempty"`
-	Implies    []string `json:"implies,omitempty"`
-	Tags       []string `json:"tags,omitempty"`
+	RuleID             string             `json:"rule_id"`
+	Product            string             `json:"product"`
+	Vendor             string             `json:"vendor,omitempty"`
+	Category           string             `json:"category,omitempty"`
+	Version            string             `json:"version,omitempty"`
+	CPE                string             `json:"cpe,omitempty"`
+	Confidence         int                `json:"confidence,omitempty"`
+	VersionConfidence  int                `json:"version_confidence,omitempty"`  // Provenance confidence for Version when merged from a lower/different-confidence rule (DS-05)
+	CPEConfidence      int                `json:"cpe_confidence,omitempty"`      // Provenance confidence for CPE when merged from a different-confidence rule (DS-05)
+	VendorConfidence   int                `json:"vendor_confidence,omitempty"`   // Provenance confidence for Vendor across multi-stage JSON handoffs (DS-05)
+	ProductConfidence  int                `json:"product_confidence,omitempty"`  // Provenance confidence for Product across multi-stage JSON handoffs (DS-05)
+	CategoryConfidence int                `json:"category_confidence,omitempty"` // Provenance confidence for Category across multi-stage JSON handoffs (DS-05)
+	Implies            []string           `json:"implies,omitempty"`
+	Tags               []string           `json:"tags,omitempty"`
+	TypedBase          *FingerprintMatch  `json:"typed_base,omitempty"`      // Original typed CPE evidence before absorbing part-less evidence (DS-05 stage associativity across JSON)
+	MergedPartless     []FingerprintMatch `json:"merged_partless,omitempty"` // Part-less evidence absorbed when only one CPE part was visible (DS-05 stage associativity across JSON)
+}
+
+// StripInternalFingerprintMetadata returns a copy of fps with internal multi-stage deduplication
+// scratch fields cleared so storage mappings and public API JSON stay clean and minimal.
+func StripInternalFingerprintMetadata(fps []FingerprintMatch) []FingerprintMatch {
+	if len(fps) == 0 {
+		return fps
+	}
+	out := make([]FingerprintMatch, len(fps))
+	for i, m := range fps {
+		m.VersionConfidence = 0
+		m.CPEConfidence = 0
+		m.VendorConfidence = 0
+		m.ProductConfidence = 0
+		m.CategoryConfidence = 0
+		m.TypedBase = nil
+		m.MergedPartless = nil
+		out[i] = m
+	}
+	return out
 }
 
 // VulnMatch records a CPE-mapped known vulnerability (CVE) derived from product + version,
@@ -215,6 +281,7 @@ type VulnMatch struct {
 // AssetRecord is the unified L7 + enriched asset document.
 type AssetRecord struct {
 	TaskID       string             `json:"task_id"`
+	Tenant       string             `json:"tenant,omitempty"`
 	IP           string             `json:"ip"`
 	Port         uint16             `json:"port"`
 	Transport    string             `json:"transport"`
@@ -261,9 +328,24 @@ type HostSummary struct {
 	RecentEvents []AssetEvent       `json:"recent_events,omitempty"`
 }
 
-// Key returns the canonical identity key for Asset Drift tracking.
+// Key returns the canonical identity key for Asset Drift tracking and storage deduplication.
+// It normalizes IPv4/IPv6 text forms (unmapping ::ffff:a.b.c.d), defaults empty transport to "tcp",
+// and normalizes SNI to lowercase without trailing DNS root dots.
 func (a *AssetRecord) Key() string {
-	return fmt.Sprintf("%s:%d/%s/%s", a.IP, a.Port, a.Transport, a.SNI)
+	ip := strings.TrimSpace(a.IP)
+	if addr, err := netip.ParseAddr(ip); err == nil {
+		ip = addr.Unmap().String()
+	}
+	tr := strings.ToLower(strings.TrimSpace(a.Transport))
+	if tr == "" {
+		tr = "tcp"
+	}
+	sni := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(a.SNI)), ".")
+	base := fmt.Sprintf("%s:%d/%s/%s", ip, a.Port, tr, sni)
+	if t := strings.TrimSpace(a.Tenant); t != "" {
+		return t + "|" + base
+	}
+	return base
 }
 
 // ComputeStateHash computes a deterministic digest of all security-relevant asset state fields.
@@ -301,9 +383,11 @@ func (a *AssetRecord) ComputeStateHash() string {
 	return hex.EncodeToString(sum[:16])
 }
 
-// AssetEvent represents an Asset Drift or Risk Alert event emitted by enricher.
+// AssetEvent represents an Asset Drift or Risk Alert event emitted by enricher or control plane.
 type AssetEvent struct {
-	EventType  string    `json:"event_type"` // "asset_discovered" | "asset_changed" | "cert_expiring" | "cert_lint_error" | "high_risk_exposure"
+	EventID    string    `json:"event_id,omitempty"` // deterministic idempotency key for at-least-once bus redelivery
+	Tenant     string    `json:"tenant,omitempty"`
+	EventType  string    `json:"event_type"` // "asset_discovered" | "asset_changed" | "asset_disappeared" | "cert_expiring" | "cert_lint_error" | "high_risk_exposure"
 	Severity   string    `json:"severity,omitempty"`
 	AssetKey   string    `json:"asset_key"`
 	IP         string    `json:"ip"`
@@ -313,9 +397,36 @@ type AssetEvent struct {
 	ObservedAt time.Time `json:"observed_at"`
 }
 
+// EnsureEventID computes and populates a deterministic 32-hex-char idempotency key for this event
+// so at-least-once broker redeliveries never duplicate stored events or inflate counters,
+// without colliding distinct events occurring within the same minute.
+func (e *AssetEvent) EnsureEventID() string {
+	if e == nil {
+		return ""
+	}
+	if e.EventID != "" {
+		return e.EventID
+	}
+	tsKey := ""
+	if !e.ObservedAt.IsZero() {
+		tsKey = e.ObservedAt.UTC().Format(time.RFC3339Nano)
+	}
+	raw := fmt.Sprintf("%s|%s|%s|%s|%s|%d|%s|%s|%s",
+		strings.TrimSpace(e.Tenant), e.EventType, e.Severity, e.AssetKey, e.IP, e.Port, e.Protocol, e.Detail, tsKey)
+	sum := sha256.Sum256([]byte(raw))
+	e.EventID = hex.EncodeToString(sum[:16])
+	return e.EventID
+}
+
+// DeduplicationID implements transport.MessageIDProvider for broker-side message deduplication (e.g. Nats-Msg-Id).
+func (e *AssetEvent) DeduplicationID() string {
+	return e.EnsureEventID()
+}
+
 // TaskSummary tracks the live lifecycle of a control-plane scan task.
 type TaskSummary struct {
 	TaskID      string    `json:"task_id"`
+	Tenant      string    `json:"tenant,omitempty"`
 	Targets     string    `json:"targets"`
 	Domains     string    `json:"domains,omitempty"`
 	Ports       string    `json:"ports"`
@@ -333,6 +444,7 @@ type TaskSummary struct {
 // ScheduleSpec defines a recurring periodic scan job for continuous Asset Drift monitoring.
 type ScheduleSpec struct {
 	ID              string    `json:"id"`
+	Tenant          string    `json:"tenant,omitempty"`
 	Name            string    `json:"name"`
 	Targets         string    `json:"targets"`
 	Ports           string    `json:"ports"`

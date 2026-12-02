@@ -74,6 +74,7 @@ func RunAllInOne(ctx context.Context, cfg PipelineConfig, tasks []*schema.ScanTa
 		Workers:            cfg.ProberWorkers,
 		ProbeTimeout:       cfg.ProbeTimeout,
 		MaxOpenPortsPerIP:  cfg.MaxOpenPortsPerIP,
+		Exclude:            cfg.Exclude,
 		ProbeEngine:        cfg.ProbeEngine,
 		ScreenshotEndpoint: cfg.ScreenshotEndpoint,
 	})
@@ -95,28 +96,45 @@ func RunAllInOne(ctx context.Context, cfg PipelineConfig, tasks []*schema.ScanTa
 		enr.SetWorkers(cfg.EnrichWorkers)
 	}
 
-	var discWG, probeWG, enrWG sync.WaitGroup
+	pipeCtx, pipeCancel := context.WithCancel(ctx)
+	defer pipeCancel()
+
+	var (
+		discWG, probeWG, enrWG    sync.WaitGroup
+		discErr, probeErr, enrErr error
+		pubErr                    error
+	)
 
 	discWG.Add(1)
 	go func() {
 		defer discWG.Done()
-		_ = disc.Run(ctx)
+		discErr = disc.Run(pipeCtx)
+		if discErr != nil {
+			pipeCancel()
+		}
 	}()
 
 	probeWG.Add(1)
 	go func() {
 		defer probeWG.Done()
-		_ = prb.Run(ctx)
+		probeErr = prb.Run(pipeCtx)
+		if probeErr != nil {
+			pipeCancel()
+		}
 	}()
 
 	enrWG.Add(1)
 	go func() {
 		defer enrWG.Done()
-		_ = enr.Run(ctx)
+		enrErr = enr.Run(pipeCtx)
+		if enrErr != nil {
+			pipeCancel()
+		}
 	}()
 
 	for _, t := range tasks {
-		if err := bus.Publish(ctx, transport.TopicScanTasks, t); err != nil {
+		if err := bus.Publish(pipeCtx, transport.TopicScanTasks, t); err != nil {
+			pubErr = err
 			break
 		}
 	}
@@ -132,5 +150,11 @@ func RunAllInOne(ctx context.Context, cfg PipelineConfig, tasks []*schema.ScanTa
 	enrWG.Wait()
 
 	_ = bus.CloseTopic(transport.TopicAssetEvents)
-	return ctx.Err()
+
+	for _, err := range []error{pubErr, discErr, probeErr, enrErr, ctx.Err()} {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }

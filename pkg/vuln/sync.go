@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 // DefaultCISAKEVURL is the official CISA Known Exploited Vulnerabilities JSON catalog endpoint.
@@ -318,13 +320,16 @@ func SyncFeeds(ctx context.Context, cfg SyncConfig) (*SyncReport, error) {
 			if ke, ok := LookupKEV(r.cve); ok {
 				allRules = append(allRules, ExternalCVERule{
 					Product:       r.productKey,
+					Part:          r.cpePart,
 					Vendor:        r.cpeVendor,
 					CPEProduct:    r.cpeProduct,
 					CVE:           r.cve,
 					CVSS:          r.cvss,
 					Severity:      r.severity,
 					MinVersion:    r.minVer,
+					MinExclusive:  r.minExcl,
 					MaxVersion:    r.maxVer,
+					MaxInclusive:  r.maxIncl,
 					ExcludeVers:   r.excludeVers,
 					Summary:       r.summary,
 					KEV:           true,
@@ -406,7 +411,15 @@ func dedupExternalRules(in []ExternalCVERule) []ExternalCVERule {
 	seen := make(map[string]bool, len(in))
 	out := make([]ExternalCVERule, 0, len(in))
 	for _, r := range in {
-		k := strings.ToLower(r.Product) + "|" + strings.ToUpper(r.CVE) + "|" + r.MinVersion + "|" + r.MaxVersion
+		part := strings.ToLower(strings.TrimSpace(r.Part))
+		if part == "" {
+			part = "a"
+		}
+		k := fmt.Sprintf("%s|%s|%s|%s|%s|%s|%t|%s|%t|%s",
+			part, strings.ToLower(strings.TrimSpace(r.Vendor)), strings.ToLower(strings.TrimSpace(r.CPEProduct)),
+			strings.ToLower(strings.TrimSpace(r.Product)), strings.ToUpper(strings.TrimSpace(r.CVE)),
+			strings.TrimSpace(r.MinVersion), r.MinExclusive, strings.TrimSpace(r.MaxVersion), r.MaxInclusive,
+			strings.Join(r.ExcludeVers, ","))
 		if seen[k] {
 			continue
 		}
@@ -424,51 +437,23 @@ func dedupExternalRules(in []ExternalCVERule) []ExternalCVERule {
 
 // WriteRulesYAML serializes ExternalCVERules atomically into templates/vulns/-compatible YAML.
 func WriteRulesYAML(outPath string, rules []ExternalCVERule) error {
+	cleaned := make([]ExternalCVERule, len(rules))
+	for i, r := range rules {
+		if r.Part == "a" {
+			r.Part = ""
+		}
+		r.Summary = strings.ReplaceAll(strings.TrimSpace(r.Summary), "\n", " ")
+		cleaned[i] = r
+	}
+	body, err := yaml.Marshal(cleaned)
+	if err != nil {
+		return fmt.Errorf("vuln: marshal YAML: %w", err)
+	}
 	var sb strings.Builder
 	sb.WriteString("# Auto-synced CISA KEV / OSV Vulnerability Intelligence Feed\n")
 	sb.WriteString("# Generated at: " + time.Now().UTC().Format(time.RFC3339) + "\n\n")
-	for _, r := range rules {
-		fmt.Fprintf(&sb, "- product: %s\n", yamlClean(r.Product))
-		if r.Part != "" && r.Part != "a" {
-			fmt.Fprintf(&sb, "  part: %s\n", yamlClean(r.Part))
-		}
-		if r.Vendor != "" {
-			fmt.Fprintf(&sb, "  vendor: %s\n", yamlClean(r.Vendor))
-		}
-		if r.CPEProduct != "" {
-			fmt.Fprintf(&sb, "  cpe_product: %s\n", yamlClean(r.CPEProduct))
-		}
-		fmt.Fprintf(&sb, "  cve: %s\n", yamlClean(r.CVE))
-		fmt.Fprintf(&sb, "  cvss: %.1f\n", r.CVSS)
-		if r.Severity != "" {
-			fmt.Fprintf(&sb, "  severity: %s\n", yamlClean(r.Severity))
-		}
-		if r.MinVersion != "" {
-			fmt.Fprintf(&sb, "  min_version: %q\n", r.MinVersion)
-			if r.MinExclusive {
-				sb.WriteString("  min_exclusive: true\n")
-			}
-		}
-		if r.MaxVersion != "" {
-			fmt.Fprintf(&sb, "  max_version: %q\n", r.MaxVersion)
-			if r.MaxInclusive {
-				sb.WriteString("  max_inclusive: true\n")
-			}
-		}
-		if r.KEV {
-			sb.WriteString("  kev: true\n")
-		}
-		if r.RansomwareUse {
-			sb.WriteString("  ransomware_use: true\n")
-		}
-		if r.CWE != "" {
-			fmt.Fprintf(&sb, "  cwe: %s\n", yamlClean(r.CWE))
-		}
-		if r.Summary != "" {
-			fmt.Fprintf(&sb, "  summary: %q\n", strings.ReplaceAll(r.Summary, "\n", " "))
-		}
-		sb.WriteByte('\n')
-	}
+	sb.Write(body)
+
 	dir := filepath.Dir(outPath)
 	if dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o750); err != nil {
@@ -480,12 +465,4 @@ func WriteRulesYAML(outPath string, rules []ExternalCVERule) error {
 		return err
 	}
 	return os.Rename(tmp, outPath)
-}
-
-func yamlClean(s string) string {
-	s = strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(s), "\r", ""), "\n", " ")
-	if strings.ContainsAny(s, ":#\"'") {
-		return fmt.Sprintf("%q", s)
-	}
-	return s
 }

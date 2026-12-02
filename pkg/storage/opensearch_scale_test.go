@@ -38,8 +38,8 @@ func TestOpenSearchShardsConfigAndScrollExport(t *testing.T) {
 					"hits": {
 						"total": {"value": 3},
 						"hits": [
-							{"_source": {"ip":"1.1.1.1","port":80,"transport":"tcp","protocol":"http"}, "sort":[1700000000001,"1.1.1.1",80,"tcp",""]},
-							{"_source": {"ip":"1.1.1.2","port":443,"transport":"tcp","protocol":"https"}, "sort":[1700000000002,"1.1.1.2",443,"tcp",""]}
+							{"_source": {"ip":"1.1.1.1","port":80,"transport":"tcp","protocol":"http"}, "sort":[1700000000001,"1.1.1.1",80,"tcp","",""]},
+							{"_source": {"ip":"1.1.1.2","port":443,"transport":"tcp","protocol":"https"}, "sort":[1700000000002,"1.1.1.2",443,"tcp","",""]}
 						]
 					}
 				}`))
@@ -53,7 +53,7 @@ func TestOpenSearchShardsConfigAndScrollExport(t *testing.T) {
 				"hits": {
 					"total": {"value": 3},
 					"hits": [
-						{"_source": {"ip":"1.1.1.3","port":22,"transport":"tcp","protocol":"ssh"}, "sort":[1700000000003,"1.1.1.3",22,"tcp",""]}
+						{"_source": {"ip":"1.1.1.3","port":22,"transport":"tcp","protocol":"ssh"}, "sort":[1700000000003,"1.1.1.3",22,"tcp","",""]}
 					]
 				}
 			}`))

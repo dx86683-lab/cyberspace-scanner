@@ -63,6 +63,8 @@ func ProbeQUIC(ctx context.Context, addr, sni string, timeout time.Duration) (*Q
 		return nil, err
 	}
 	defer func() { _ = conn.Close() }()
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stopCancel()
 
 	dl := time.Now().Add(timeout)
 	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
@@ -272,18 +274,25 @@ func buildQUICTLSInfo(sh *ParsedServerHello, alpn, sni string, certs []*x509.Cer
 		info.IsCA = cert.IsCA
 		info.Subject = cert.Subject.String()
 		info.Issuer = cert.Issuer.String()
-		sans := make([]string, 0, len(cert.DNSNames)+len(cert.IPAddresses))
+		sans := make([]string, 0, len(cert.DNSNames)+len(cert.IPAddresses)+len(cert.EmailAddresses)+len(cert.URIs))
 		sans = append(sans, cert.DNSNames...)
 		for _, ip := range cert.IPAddresses {
 			sans = append(sans, ip.String())
+		}
+		sans = append(sans, cert.EmailAddresses...)
+		for _, u := range cert.URIs {
+			if u != nil {
+				sans = append(sans, u.String())
+			}
 		}
 		info.SANs = sans
 		info.SignatureAlgorithm = cert.SignatureAlgorithm.String()
 		info.KeyAlgorithm, info.KeyBits = publicKeyInfo(cert)
 		info.NotBefore = cert.NotBefore.UTC()
 		info.NotAfter = cert.NotAfter.UTC()
-		info.SelfSigned = bytes.Equal(cert.RawSubject, cert.RawIssuer) && cert.CheckSignatureFrom(cert) == nil
-		info.TrustedCA = verifySystemTrust(certs, sni)
+		info.SelfSigned = bytes.Equal(cert.RawSubject, cert.RawIssuer) &&
+			cert.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature) == nil
+		info.TrustedCA, info.ChainTrusted, info.HostnameMismatch = verifySystemTrustDetailed(certs, sni)
 		now := time.Now().UTC()
 		info.Expired = now.After(cert.NotAfter)
 		info.ExpiringDays = int(cert.NotAfter.Sub(now).Hours() / 24)
@@ -514,13 +523,13 @@ func sliceQUICLongPacket(b []byte) (pkt []byte, consumed int, ok bool) {
 	off += scidLen
 	if pktType == 0 { // Initial has Token Length + Token
 		tokLen, n := readQUICVarint(b[off:])
-		if n == 0 || off+n+int(tokLen) > len(b) {
+		if n == 0 || tokLen > uint64(len(b)-off-n) {
 			return nil, 0, false
 		}
 		off += n + int(tokLen)
 	}
 	remLen, n := readQUICVarint(b[off:])
-	if n == 0 || off+n+int(remLen) > len(b) {
+	if n == 0 || remLen > uint64(len(b)-off-n) {
 		return nil, 0, false
 	}
 	total := off + n + int(remLen)
@@ -546,7 +555,7 @@ func decryptQUICLongPacket(raw []byte, keys *quicKeys) ([]byte, error) {
 	}
 	if pktType == 0 {
 		tokLen, n := readQUICVarint(pkt[off:])
-		if n == 0 || off+n+int(tokLen) >= len(pkt) {
+		if n == 0 || tokLen >= uint64(len(pkt)-off-n) {
 			return nil, fmt.Errorf("truncated token")
 		}
 		off += n + int(tokLen)
@@ -719,15 +728,27 @@ func extractQUICCryptoFrames(plain []byte, asm *cryptoAssembler) {
 				return
 			}
 			off += n4
+			if rangeCnt > uint64(len(plain)-off) {
+				return
+			}
 			for i := uint64(0); i < rangeCnt && off < len(plain); i++ {
 				_, ga := readQUICVarint(plain[off:])
+				if ga == 0 {
+					return
+				}
 				off += ga
 				_, ra := readQUICVarint(plain[off:])
+				if ra == 0 {
+					return
+				}
 				off += ra
 			}
 			if ft == 0x03 {
 				for i := 0; i < 3 && off < len(plain); i++ {
 					_, ecn := readQUICVarint(plain[off:])
+					if ecn == 0 {
+						return
+					}
 					off += ecn
 				}
 			}
@@ -738,7 +759,7 @@ func extractQUICCryptoFrames(plain []byte, asm *cryptoAssembler) {
 			}
 			off += n1
 			cLen, n2 := readQUICVarint(plain[off:])
-			if n2 == 0 || off+n2+int(cLen) > len(plain) {
+			if n2 == 0 || cLen > uint64(len(plain)-off-n2) {
 				return
 			}
 			off += n2
@@ -826,7 +847,7 @@ func parseQUICEncryptedExtensions(body []byte) (alpn string, tp map[string]strin
 				}
 				p += n1
 				vl, n2 := readQUICVarint(data[p:])
-				if n2 == 0 || p+n2+int(vl) > len(data) {
+				if n2 == 0 || vl > uint64(len(data)-p-n2) {
 					break
 				}
 				p += n2
@@ -870,13 +891,19 @@ func parseTLS13CertificateMsg(body []byte) []*x509.Certificate {
 		end = len(body)
 	}
 	var certs []*x509.Certificate
-	for pos+3 <= end && len(certs) < 10 {
+	for entryIdx := 0; pos+3 <= end && len(certs) < 10; entryIdx++ {
 		certLen := int(body[pos])<<16 | int(body[pos+1])<<8 | int(body[pos+2])
 		pos += 3
 		if certLen <= 0 || pos+certLen > end {
 			break
 		}
-		if c, err := x509.ParseCertificate(body[pos : pos+certLen]); err == nil {
+		c, err := x509.ParseCertificate(body[pos : pos+certLen])
+		if err != nil {
+			// Never silently promote an intermediate CA into certs[0] if the leaf fails to parse.
+			if entryIdx == 0 {
+				return nil
+			}
+		} else {
 			certs = append(certs, c)
 		}
 		pos += certLen

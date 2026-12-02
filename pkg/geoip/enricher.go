@@ -4,6 +4,7 @@ import (
 	"encoding/csv"
 	"fmt"
 	"io"
+	"math"
 	"net/netip"
 	"os"
 	"strings"
@@ -28,13 +29,22 @@ type Enricher struct {
 }
 
 // LoadCityMMDB attaches a MaxMind GeoLite2-City.mmdb binary database.
+// Rejects non-city databases (such as GeoLite2-ASN or Country-only files) so coordinate health checks remain accurate.
 func (e *Enricher) LoadCityMMDB(path string) error {
 	r, err := OpenMMDB(path)
 	if err != nil {
 		return err
 	}
+	if !isCityDatabaseType(r.DatabaseType()) {
+		return fmt.Errorf("mmdb: %s has database_type %q, expected a City/location database", path, r.DatabaseType())
+	}
 	e.cityMMDB = r
 	return nil
+}
+
+// HasCityMMDB reports whether a city-level MMDB with coordinate data is loaded.
+func (e *Enricher) HasCityMMDB() bool {
+	return e != nil && e.cityMMDB != nil
 }
 
 // LoadASNMMDB attaches a MaxMind GeoLite2-ASN.mmdb binary database.
@@ -43,8 +53,30 @@ func (e *Enricher) LoadASNMMDB(path string) error {
 	if err != nil {
 		return err
 	}
+	if !isASNDatabaseType(r.DatabaseType()) {
+		return fmt.Errorf("mmdb: %s has database_type %q, expected an ASN/ISP database", path, r.DatabaseType())
+	}
 	e.asnMMDB = r
 	return nil
+}
+
+func isCityDatabaseType(dt string) bool {
+	low := strings.ToLower(strings.TrimSpace(dt))
+	if low == "" {
+		return false
+	}
+	if strings.Contains(low, "city") || strings.Contains(low, "enterprise") || strings.Contains(low, "location") {
+		return true
+	}
+	return false
+}
+
+func isASNDatabaseType(dt string) bool {
+	low := strings.ToLower(strings.TrimSpace(dt))
+	if low == "" {
+		return false
+	}
+	return strings.Contains(low, "asn") || strings.Contains(low, "isp") || strings.Contains(low, "enterprise")
 }
 
 // NewDefaultEnricher builds an IP enricher preloaded with well-known cloud and CDN ranges.
@@ -190,6 +222,20 @@ func (e *Enricher) Lookup(ipStr string) *schema.GeoInfo {
 				if sub0, ok := subs[0].(map[string]any); ok {
 					if reg := nestedString(sub0, "names", "en"); reg != "" {
 						info.Region = reg
+					}
+				}
+			}
+			if loc, ok := rec["location"].(map[string]any); ok {
+				lat, okLat := toFloat64(loc["latitude"])
+				lon, okLon := toFloat64(loc["longitude"])
+				if okLat && okLon && !math.IsNaN(lat) && !math.IsInf(lat, 0) && !math.IsNaN(lon) && !math.IsInf(lon, 0) &&
+					lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180 {
+					info.Location = &schema.GeoPoint{Lat: lat, Lon: lon}
+					if acc := toUint64(loc["accuracy_radius"]); acc > 0 {
+						if acc > math.MaxUint16 {
+							acc = math.MaxUint16
+						}
+						info.AccuracyRadius = uint16(acc)
 					}
 				}
 			}

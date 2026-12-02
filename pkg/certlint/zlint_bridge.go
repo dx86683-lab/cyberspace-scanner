@@ -16,8 +16,25 @@ import (
 const maxZLintCacheEntries = 50000
 
 type zlintCacheEntry struct {
-	errs  []string
-	warns []string
+	fatalErrs  []string
+	rfcErrs    []string
+	webPKIErrs []string
+	warns      []string
+}
+
+func isWebPKIPolicySource(src lint.LintSource) bool {
+	switch src {
+	case lint.CABFBaselineRequirements,
+		lint.CABFEVGuidelines,
+		lint.MozillaRootStorePolicy,
+		lint.AppleRootStorePolicy,
+		lint.ChromeRootStorePolicy,
+		lint.RFC6960,
+		lint.RFC6962:
+		return true
+	default:
+		return false
+	}
 }
 
 var (
@@ -68,7 +85,7 @@ func AuditRawDER(info *schema.TLSInfo, rawDER []byte) {
 		key = hex.EncodeToString(sum[:])
 	}
 	if cached, ok := lookupZLintCache(key); ok {
-		mergeZLintFindings(info, cached.errs, cached.warns)
+		mergeZLintFindings(info, cached)
 		return
 	}
 	zcert, err := zx509.ParseCertificate(rawDER)
@@ -79,8 +96,9 @@ func AuditRawDER(info *schema.TLSInfo, rawDER []byte) {
 }
 
 // AuditZCryptoCertificate runs filtered & cached WebPKI zmap/zlint/v3 checks on zcert.
-// For self-signed internal/device certificates, WebPKI CABF/Root-Store errors are downgraded to warnings
-// so internal self-signed certs do not flood high-severity compliance alerts.
+// WebPKI CABF/Root-Store policy errors apply only to publicly-trusted certs (info.TrustedCA);
+// for untrusted private/internal enterprise CAs and self-signed certs they are downgraded to warnings,
+// while fatal structural errors always remain errors.
 func AuditZCryptoCertificate(info *schema.TLSInfo, zcert *zx509.Certificate) {
 	if info == nil || zcert == nil {
 		return
@@ -92,61 +110,89 @@ func AuditZCryptoCertificate(info *schema.TLSInfo, zcert *zx509.Certificate) {
 	}
 	if key != "" {
 		if cached, ok := lookupZLintCache(key); ok {
-			mergeZLintFindings(info, cached.errs, cached.warns)
+			mergeZLintFindings(info, cached)
 			return
 		}
 	}
 
-	rs := zlint.LintCertificateEx(zcert, webPKIRegistry())
+	reg := webPKIRegistry()
+	rs := zlint.LintCertificateEx(zcert, reg)
 	if rs == nil || len(rs.Results) == 0 {
 		return
 	}
-	var errs, warns []string
+	var entry zlintCacheEntry
 	for name, res := range rs.Results {
 		if res == nil {
 			continue
 		}
 		switch res.Status {
-		case lint.Error, lint.Fatal:
-			errs = append(errs, name)
+		case lint.Fatal:
+			entry.fatalErrs = append(entry.fatalErrs, name)
+		case lint.Error:
+			if l := reg.ByName(name); l != nil && isWebPKIPolicySource(l.Source) {
+				entry.webPKIErrs = append(entry.webPKIErrs, name)
+			} else {
+				entry.rfcErrs = append(entry.rfcErrs, name)
+			}
 		case lint.Warn:
-			warns = append(warns, name)
+			entry.warns = append(entry.warns, name)
 		}
 	}
-	sort.Strings(errs)
-	sort.Strings(warns)
+	sort.Strings(entry.fatalErrs)
+	sort.Strings(entry.rfcErrs)
+	sort.Strings(entry.webPKIErrs)
+	sort.Strings(entry.warns)
 	if key != "" {
-		storeZLintCache(key, zlintCacheEntry{errs: errs, warns: warns})
+		storeZLintCache(key, entry)
 	}
-	mergeZLintFindings(info, errs, warns)
+	mergeZLintFindings(info, entry)
 }
 
-func mergeZLintFindings(info *schema.TLSInfo, errs, warns []string) {
-	seenErr := make(map[string]bool, len(info.LintErrors)+len(errs))
-	seenWarn := make(map[string]bool, len(info.LintWarnings)+len(warns))
+func mergeZLintFindings(info *schema.TLSInfo, entry zlintCacheEntry) {
+	seenErr := make(map[string]bool, len(info.LintErrors)+len(entry.fatalErrs)+len(entry.rfcErrs)+len(entry.webPKIErrs))
+	seenWarn := make(map[string]bool, len(info.LintWarnings)+len(entry.warns)+len(entry.webPKIErrs))
 	for _, e := range info.LintErrors {
 		seenErr[e] = true
 	}
 	for _, w := range info.LintWarnings {
 		seenWarn[w] = true
 	}
-	for _, name := range errs {
-		// Self-signed certs are not publicly issued WebPKI certs; keep RFC/CABF findings as warnings.
-		if info.SelfSigned {
-			if !seenWarn[name] {
-				seenWarn[name] = true
-				info.LintWarnings = append(info.LintWarnings, name)
-			}
-		} else if !seenErr[name] {
+	addErr := func(name string) {
+		if !seenErr[name] {
 			seenErr[name] = true
 			info.LintErrors = append(info.LintErrors, name)
 		}
 	}
-	for _, name := range warns {
+	addWarn := func(name string) {
 		if !seenWarn[name] {
 			seenWarn[name] = true
 			info.LintWarnings = append(info.LintWarnings, name)
 		}
+	}
+
+	// Fatal X.509/ASN.1 structural errors are always errors regardless of trust chain.
+	for _, name := range entry.fatalErrs {
+		addErr(name)
+	}
+	// Core RFC 5280/3279/5480/5891 errors apply to all non-self-signed certificates.
+	for _, name := range entry.rfcErrs {
+		if info.SelfSigned {
+			addWarn(name)
+		} else {
+			addErr(name)
+		}
+	}
+	// WebPKI CABF/Root-Store/CT policy errors apply strictly to certificates chaining to a publicly-trusted WebPKI CA
+	// (even if expired or probed with a mismatched hostname/IP); private/enterprise CAs and self-signed certs get warnings (PR-10).
+	for _, name := range entry.webPKIErrs {
+		if info.TrustedCA || info.ChainTrusted {
+			addErr(name)
+		} else {
+			addWarn(name)
+		}
+	}
+	for _, name := range entry.warns {
+		addWarn(name)
 	}
 }
 

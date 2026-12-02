@@ -123,6 +123,17 @@ func (ts *IPv4TargetSet) IntervalCount() int {
 	return len(ts.intervals)
 }
 
+// Contains reports whether ip belongs to the active IPv4TargetSet in O(log K) time.
+func (ts *IPv4TargetSet) Contains(ip uint32) bool {
+	if ts == nil || len(ts.intervals) == 0 {
+		return false
+	}
+	i := sort.Search(len(ts.intervals), func(i int) bool {
+		return ts.intervals[i].End >= ip
+	})
+	return i < len(ts.intervals) && ts.intervals[i].Start <= ip
+}
+
 // At maps an index in [0, Total()) to its exact IPv4 uint32 address in O(log K) time, 0 allocs.
 func (ts *IPv4TargetSet) At(idx uint64) uint32 {
 	if ts == nil || idx >= ts.total || len(ts.intervals) == 0 {

@@ -56,8 +56,15 @@ func TestOpenSearchDualHistoryAndSearchAfter(t *testing.T) {
 		case r.URL.Path == "/_bulk":
 			var buf [65536]byte
 			n, _ := r.Body.Read(buf[:])
-			bulkPayloads = append(bulkPayloads, string(buf[:n]))
-			_, _ = w.Write([]byte(`{"errors":false,"items":[]}`))
+			payload := string(buf[:n])
+			bulkPayloads = append(bulkPayloads, payload)
+			lines := strings.Split(strings.TrimSpace(payload), "\n")
+			nItems := len(lines) / 2
+			items := make([]string, 0, nItems)
+			for i := 0; i < nItems; i++ {
+				items = append(items, `{"index":{"status":201}}`)
+			}
+			_, _ = w.Write([]byte(`{"errors":false,"items":[` + strings.Join(items, ",") + `]}`))
 		case strings.Contains(r.URL.Path, "history-") && strings.HasSuffix(r.URL.Path, "/_search"):
 			_, _ = w.Write([]byte(`{"hits":{"total":{"value":1},"hits":[{"_source":{"ip":"1.2.3.4","port":443,"protocol":"https"}}]}}`))
 		case strings.HasSuffix(r.URL.Path, "/_search"):
@@ -65,10 +72,10 @@ func TestOpenSearchDualHistoryAndSearchAfter(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			if _, ok := req["search_after"]; ok {
 				sawSearchAfter = true
-				_, _ = w.Write([]byte(`{"hits":{"total":{"value":2},"hits":[{"_source":{"ip":"1.2.3.5","port":443,"protocol":"https"},"sort":[1700000001,"b"]}]}}`))
+				_, _ = w.Write([]byte(`{"hits":{"total":{"value":2},"hits":[{"_source":{"ip":"1.2.3.5","port":443,"protocol":"https"},"sort":[1700000001,"1.2.3.5",443,"tcp","",""]}]}}`))
 				return
 			}
-			_, _ = w.Write([]byte(`{"hits":{"total":{"value":2},"hits":[{"_source":{"ip":"1.2.3.4","port":443,"protocol":"https"},"sort":[1700000002,"a"]}]}}`))
+			_, _ = w.Write([]byte(`{"hits":{"total":{"value":2},"hits":[{"_source":{"ip":"1.2.3.4","port":443,"protocol":"https"},"sort":[1700000002,"1.2.3.4",443,"tcp","",""]}]}}`))
 		default:
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{}`))
